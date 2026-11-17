@@ -1,0 +1,28 @@
+{
+  "app_version" : "0.1.0",
+  "attitude_reference_frame" : "xArbitraryCorrectedZVertical",
+  "device_axes" : "x right, y toward top of screen, z out of screen",
+  "device_model" : "iPhone17,5",
+  "end_unix" : 1794505365.63165,
+  "requested_rate_hz" : 200,
+  "sample_counts" : {
+    "accelerometer" : 18245,
+    "barometer" : 170,
+    "device_motion" : 18244,
+    "gyroscope" : 18244,
+    "magnetometer" : 18240
+  },
+  "start_unix" : 1794505173.2662899,
+  "system_version" : "iOS 26.6.1",
+  "time_note" : "Column t in every CSV is seconds since boot. Unix time = t + time_offset.",
+  "time_offset" : 1794406367.8595386,
+  "units" : {
+    "acc \/ user_acc \/ grav" : "g (1 g = 9.80665 m\/s^2)",
+    "gyro \/ rot" : "rad\/s",
+    "mag \/ mag_cal" : "microtesla",
+    "mag_cal_accuracy" : "-1 uncalibrated, 0 low, 1 medium, 2 high",
+    "pressure_kpa" : "kPa",
+    "rel_altitude_m" : "m, relative to start of recording",
+    "roll \/ pitch \/ yaw" : "rad"
+  }
+}

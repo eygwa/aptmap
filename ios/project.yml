@@ -1,0 +1,35 @@
+# XcodeGen spec for the HushView iOS app.
+# Regenerate the Xcode project after editing this file:
+#   cd ios && xcodegen generate
+name: HushView
+options:
+  bundleIdPrefix: edu.utd
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  HushView:
+    type: application
+    platform: iOS
+    sources:
+      - path: HushView
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: edu.utd.hushview
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: HushView
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_NSMotionUsageDescription: HushView records motion and barometer data while you walk to build indoor maps.
+        # Lets recorded sessions show up in the Files app (On My iPhone > HushView)
+        INFOPLIST_KEY_UIFileSharingEnabled: YES
+        INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES

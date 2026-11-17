@@ -1,0 +1,26 @@
+# macOS
+.DS_Store
+
+# Xcode
+xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Recorded data (large, not committed)
+data/*
+!data/.gitkeep
+
+# Model weights (RoNIN weights are under SFU's non-commercial license; download from the DOI, see training/ronin_license/PROVENANCE.md)
+*.pt
+*.pth
+
+# Local RoNIN clone (re-clone from GitHub, see PROVENANCE.md)
+training/ronin/
