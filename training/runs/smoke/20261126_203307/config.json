@@ -1,0 +1,37 @@
+{
+  "epochs": 1,
+  "per_plan": 1,
+  "batch_size": 8,
+  "workers": 6,
+  "k": null,
+  "err_10min": null,
+  "lr": 0.0002,
+  "betas": [
+    0.5,
+    0.999
+  ],
+  "gamma": 0.95,
+  "lam": 50.0,
+  "dice_w": 1.0,
+  "gan_start": 0,
+  "val_every": 1,
+  "ckpt_dir": "./runs/smoke",
+  "seed": 1337,
+  "device": "mps",
+  "run_dir": "runs/smoke/20261126_203307",
+  "started": "2026-11-26 20:33:07",
+  "val_parents": [
+    "05",
+    "08",
+    "12",
+    "15"
+  ],
+  "test_parents": [
+    "03",
+    "13",
+    "16",
+    "18"
+  ],
+  "n_train_files": 210,
+  "git": "4de832d"
+}
