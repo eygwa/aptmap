@@ -1,0 +1,42 @@
+{
+  "epochs": 30,
+  "per_plan": 4,
+  "batch_size": 8,
+  "workers": 6,
+  "k": null,
+  "err_10min": 4.5,
+  "val_err": 3,
+  "lr": 0.0002,
+  "d_lr_mult": 0.5,
+  "betas": [
+    0.5,
+    0.999
+  ],
+  "gamma": 0.97,
+  "lam": 50.0,
+  "dice_w": 1.0,
+  "gan_start": 10,
+  "d_noise": 0.1,
+  "d_mask": true,
+  "val_every": 2,
+  "print_every": 5,
+  "ckpt_dir": "./runs/drift_4.5_dfix",
+  "seed": 1337,
+  "device": "mps",
+  "run_dir": "runs/drift_4.5_dfix/20261127_233955",
+  "started": "2026-11-27 23:39:55",
+  "val_parents": [
+    "05",
+    "08",
+    "12",
+    "15"
+  ],
+  "test_parents": [
+    "03",
+    "13",
+    "16",
+    "18"
+  ],
+  "n_train_files": 210,
+  "git": "a6c2628"
+}
