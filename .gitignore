@@ -24,3 +24,6 @@ data/*
 
 # Local RoNIN clone (re-clone from GitHub, see PROVENANCE.md)
 training/ronin/
+
+# Stage-2 crop banks (regenerate with cleanup_data.build_bank)
+training/banks/
