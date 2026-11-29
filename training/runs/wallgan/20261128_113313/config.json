@@ -1,0 +1,31 @@
+{
+  "tag": "ep11",
+  "weights": {
+    "aptgan": 0.7,
+    "corrupt": 0.3
+  },
+  "epochs": 30,
+  "n_batches": 300,
+  "batch_size": 8,
+  "lr": 0.0002,
+  "d_lr_mult": 0.5,
+  "betas": [
+    0.5,
+    0.999
+  ],
+  "gamma": 0.95,
+  "lam": 50.0,
+  "dice_w": 1.0,
+  "gan_start": 5,
+  "d_noise": 0.1,
+  "d_mask": true,
+  "val_every": 1,
+  "print_every": 1,
+  "ckpt_dir": "./runs/wallgan",
+  "seed": 1337,
+  "device": "mps",
+  "run_dir": "runs/wallgan/20261128_113313",
+  "started": "2026-11-28 11:33:13",
+  "baseline_val_miou": 0.554890424843189,
+  "git": "d0bbad3"
+}

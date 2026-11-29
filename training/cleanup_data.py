@@ -235,3 +235,256 @@ def val_loader(folder, batch_size=8):
     keys = [("val", i) for i in range(ds.sizes()["val"])]
     batches = [keys[j:j + batch_size] for j in range(0, len(keys), batch_size)]
     return DataLoader(ds, batch_sampler=batches, num_workers=0)
+
+
+# ---------------------------------------------------------------- validation on banks
+@torch.no_grad()
+def validate_bank(gen, val_dl, device, thresh=0.5, baseline=False):
+    """walkable / wall IoU inside the mask, pooled per parent building, mIoU averaged over parents.
+       baseline=True ignores gen and scores the input map itself (the 'do nothing' score to beat)."""
+    plans = val_dl.dataset.data["val"]["plan"]
+    counts = {}                                    # parent -> [walk_inter, walk_union, wall_inter, wall_union]
+    bce_sum, n_batches, i = 0.0, 0, 0
+    if not baseline:
+        gen.eval()
+    for x, y, m in val_dl:
+        x, y, m = x.to(device), y.to(device), m.to(device)
+        if baseline:
+            prob = x[:, :1]
+            logits = torch.logit(prob.clamp(1e-4, 1 - 1e-4))
+        else:
+            logits = gen(x)
+            prob = torch.sigmoid(logits)
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
+        bce_sum += ((bce * m).sum() / m.sum().clamp(min=1)).item()
+        n_batches += 1
+        p, t, k = prob > thresh, y.bool(), m.bool()
+        for b in range(x.shape[0]):
+            pb, tb, kb = p[b], t[b], k[b]
+            c = counts.setdefault(plans[i][:2], np.zeros(4))
+            c += [(pb & tb & kb).sum().item(), ((pb | tb) & kb).sum().item(),
+                  (~pb & ~tb & kb).sum().item(), ((~pb | ~tb) & kb).sum().item()]
+            i += 1
+    out = {"val_bce": bce_sum / n_batches}
+    per_parent = []
+    for parent in sorted(counts):
+        wi, wu, ai, au = counts[parent]
+        out[f"walk_{parent}"], out[f"wall_{parent}"] = float(wi / max(wu, 1)), float(ai / max(au, 1))
+        per_parent.append((out[f"walk_{parent}"] + out[f"wall_{parent}"]) / 2)
+    out["val_miou"] = float(np.mean(per_parent))
+    if not baseline:
+        gen.train()
+    return out
+
+
+@torch.no_grad()
+def save_samples_bank(gen, val_ds, device, path=None, idxs=(0, 44, 88, 132), outline=True):
+    """input map | prediction | label per row (mask in red). path=None shows it inline."""
+    import matplotlib.pyplot as plt
+    gen.eval()
+    fig, axs = plt.subplots(len(idxs), 3, figsize=(9, 3 * len(idxs)), squeeze=False)
+    plans = val_ds.data["val"]["plan"]
+    for r, i in enumerate(idxs):
+        x, y, m = val_ds[("val", i)]
+        prob = torch.sigmoid(gen(x[None].to(device)))[0, 0].cpu().numpy()
+        for c, (img, title) in enumerate([(x[0], f"{plans[i]}  input"), (prob, "prediction"), (y[0], "label")]):
+            ax = axs[r, c]
+            ax.imshow(np.asarray(img), origin="lower", cmap="gray", vmin=0, vmax=1, interpolation="nearest")
+            if outline:
+                ax.contour(m[0].numpy(), levels=[0.5], colors="red", linewidths=0.6, origin="lower")
+            ax.set_title(title, fontsize=9)
+            ax.axis("off")
+    plt.tight_layout()
+    if path is None:
+        plt.show()
+    else:
+        fig.savefig(path, dpi=70)
+        plt.close(fig)
+    gen.train()
+
+
+# ---------------------------------------------------------------- full pipeline: traces -> aptgan -> wallgan
+def wall_input(apt_prob, m, traffic):
+    """stack stage-2 input exactly like the banks: (aptgan prob, mask, traffic) -> (B, 3, H, W)"""
+    traffic = torch.round(traffic * TRAFFIC_SCALE).clamp(0, 255) / TRAFFIC_SCALE   # same uint8 rounding as banks
+    return torch.cat([apt_prob, m, traffic], dim=1)
+
+
+@torch.no_grad()
+def run_pipeline(aptgan, walls, X, M, device="mps"):
+    """X: (B,5,H,W) traces, M: (B,1,H,W) -> {"aptgan": prob, <wall name>: prob, ...} on cpu"""
+    X, M = X.to(device), M.to(device)
+    apt = torch.sigmoid(aptgan(X))
+    out = {"aptgan": apt.cpu()}
+    for name, g in walls.items():
+        out[name] = torch.sigmoid(g(wall_input(apt, M, X[:, :1]))).cpu()
+    return out
+
+
+def iou_counts(prob, y, m, thresh=0.5):
+    """per-example [walk_inter, walk_union, wall_inter, wall_union] inside the mask"""
+    p, t, k = prob > thresh, y.bool(), m.bool()
+    return torch.stack([(p & t & k).sum((1, 2, 3)), ((p | t) & k).sum((1, 2, 3)),
+                        (~p & ~t & k).sum((1, 2, 3)), ((~p | ~t) & k).sum((1, 2, 3))], 1).double().numpy()
+
+
+@torch.no_grad()
+def eval_pipeline(aptgan, walls, paths, test_errs=(0, 3, 5, 10), threshs=(0.5,), per_plan=4, seed=0,
+                  workers=6, device="mps"):
+    """same val examples for every model at each drift level; one row per (model, test_err, thresh):
+       walk/wall IoU pooled per parent building, mIoU = mean over parents of (walk + wall) / 2.
+       A pixel counts as walkable when p > thresh, so a HIGHER thresh keeps MORE walls."""
+    from rasterize import TraceDataset
+    import pandas as pd
+    aptgan.eval(); [g.eval() for g in walls.values()]
+    rows = []
+    for te in test_errs:
+        t0 = time.time()
+        ds = TraceDataset(paths, per_plan=per_plan, train=False, seed=seed, err=te)
+        dl = DataLoader(ds, batch_size=8, shuffle=False, num_workers=workers, timeout=600)
+        parents = [ds.paths[i % len(ds.paths)].stem[:2] for i in range(len(ds))]
+        counts, i = {}, 0
+        for X, Y, M in dl:
+            outs = run_pipeline(aptgan, walls, X, M, device)
+            for name, prob in outs.items():
+                for th in threshs:
+                    c = iou_counts(prob, Y, M, th)
+                    for b in range(len(c)):
+                        per = counts.setdefault((name, th), {})
+                        per[parents[i + b]] = per.get(parents[i + b], np.zeros(4)) + c[b]
+            i += len(X)
+        for (name, th), per in counts.items():
+            walk = {p: c[0] / max(c[1], 1) for p, c in per.items()}
+            wall = {p: c[2] / max(c[3], 1) for p, c in per.items()}
+            rows.append(dict(model=name, test_err=te, thresh=th,
+                             miou=np.mean([(walk[p] + wall[p]) / 2 for p in per]),
+                             wall=np.mean(list(wall.values())), walk=np.mean(list(walk.values()))))
+        print(f"test err {te}: done in {time.time() - t0:.0f}s", flush=True)
+    return pd.DataFrame(rows)
+
+
+UNKNOWN = np.array([0.25, 0.32, 0.45])     # slate blue: outside the mask, no trace evidence
+
+
+@torch.no_grad()
+def render_pipeline(aptgan, walls, paths, test_err=3, idxs=(0, 11, 22, 33), per_plan=4, seed=0,
+                    thresh=None, outline=True, masked=True, device="mps"):
+    """one row per example: traffic | aptgan | each wallgan [| wallgan inside mask] | label
+       masked=True adds, right of each wallgan, the same map with everything outside the mask
+       painted slate blue (that area is untrained: never trust it). thresh: hard decision, p > thresh = walkable"""
+    import matplotlib.pyplot as plt
+    from rasterize import TraceDataset
+    ds = TraceDataset(paths, per_plan=per_plan, train=False, seed=seed, err=test_err)
+    cols = ["traffic", "aptgan"]
+    for name in walls:
+        cols += [name] + ([f"{name}  (in mask)"] if masked else [])
+    cols += ["label"]
+    fig, axs = plt.subplots(len(idxs), len(cols), figsize=(3 * len(cols), 3 * len(idxs)), squeeze=False)
+    for r, i in enumerate(idxs):
+        X, Y, M = ds[i]
+        outs = run_pipeline(aptgan, walls, X[None], M[None], device)
+        mk = M[0].numpy() > 0.5
+        prep = lambda p: (p > thresh).astype(float) if thresh is not None else p
+        imgs = [X[0].numpy(), prep(outs["aptgan"][0, 0].numpy())]
+        for name in walls:
+            p = prep(outs[name][0, 0].numpy())
+            imgs.append(p)
+            if masked:
+                rgb = np.repeat(p[..., None], 3, axis=-1)
+                rgb[~mk] = UNKNOWN
+                imgs.append(rgb)
+        imgs.append(Y[0].numpy())
+        for c, (ax, img) in enumerate(zip(axs[r], imgs)):
+            if c == 0:
+                ax.imshow(img, origin="lower", interpolation="nearest", cmap="viridis")
+            else:
+                ax.imshow(img, origin="lower", interpolation="nearest", cmap="gray", vmin=0, vmax=1)
+            if outline and img.ndim == 2:
+                ax.contour(mk, levels=[0.5], colors="red", linewidths=0.6, origin="lower")
+            ax.set_title(f"{ds.paths[i % len(ds.paths)].stem}  traffic" if c == 0 else cols[c], fontsize=9)
+            ax.axis("off")
+    plt.suptitle(f"test drift err_10min = {test_err}" + ("" if thresh is None else f", walkable if p > {thresh}"), y=1.0)
+    plt.tight_layout()
+    plt.show()
+
+
+# ---------------------------------------------------------------- whole-building (no crop) evaluation
+def full_example(z, rng, err=3, k=None):
+    """whole plan, no crop: X (5,H,W), Y (1,H,W), M (1,H,W), padded to a multiple of 4 for the generators.
+       k=None uses every simulated commuter in the file."""
+    from rasterize import add_drift, rasterize_x, label_from, loss_mask
+    traces = np.split(z["raw"], np.cumsum(z["lengths"])[:-1])
+    if k is not None:
+        traces = [traces[i] for i in rng.choice(len(traces), size=min(k, len(traces)), replace=False)]
+    Y = label_from(z["walkable"])
+    origin, shape = z["origin"], Y.shape
+    X = rasterize_x([add_drift(t, rng, err) for t in traces], origin, shape)
+    M = loss_mask(traces, origin, shape)
+    H, W = shape
+    pad = ((0, (-H) % 4), (0, (-W) % 4))                   # zero padding, like crop() at the edges
+    X = np.stack([np.pad(c, pad) for c in X])
+    Y, M = np.pad(Y, pad)[None].astype(np.float32), np.pad(M, pad)[None].astype(np.float32)
+    return X, Y, M
+
+
+@torch.no_grad()
+def eval_full(aptgan, walls, paths, err=3, k=None, threshs=(0.5, 0.6), seed=0, device="mps", keep=()):
+    """whole-building eval: one row per (plan, model, thresh) with walk/wall IoU inside the mask.
+       keep: plan stems whose full outputs are returned for rendering -> (df, {stem: (X, Y, M, outs)})"""
+    import pandas as pd
+    aptgan.eval(); [g.eval() for g in walls.values()]
+    rows, kept = [], {}
+    for j, p in enumerate(paths):
+        rng = np.random.default_rng([seed, j])
+        X, Y, M = (torch.from_numpy(a)[None] for a in full_example(load_npz(p), rng, err, k))
+        outs = run_pipeline(aptgan, walls, X, M, device)
+        for name, prob in outs.items():
+            for th in threshs:
+                wi, wu, ai, au = iou_counts(prob, Y, M, th)[0]
+                rows.append(dict(plan=p.stem, parent=p.stem[:2], model=name, thresh=th,
+                                 walk_i=wi, walk_u=wu, wall_i=ai, wall_u=au,
+                                 walk=wi / max(wu, 1), wall=ai / max(au, 1)))
+        if p.stem in keep:
+            kept[p.stem] = (X[0], Y[0], M[0], {n: o[0, 0] for n, o in outs.items()})
+    return pd.DataFrame(rows), kept
+
+
+def summarize_full(df):
+    """pool pixels per parent building, then average parents equally (same rule as val)"""
+    g = df.groupby(["model", "thresh", "parent"])[["walk_i", "walk_u", "wall_i", "wall_u"]].sum()
+    g["walk"], g["wall"] = g.walk_i / g.walk_u, g.wall_i / g.wall_u
+    g["miou"] = (g.walk + g.wall) / 2
+    per_parent = g[["walk", "wall", "miou"]].reset_index()
+    overall = per_parent.groupby(["model", "thresh"])[["miou", "wall", "walk"]].mean()
+    return overall, per_parent
+
+
+def render_full(kept, thresh=None, outline=True, path=None):
+    """one row per kept plan: traffic | aptgan | each wallgan | wallgan in mask | label"""
+    import matplotlib.pyplot as plt
+    stems = list(kept)
+    names = list(kept[stems[0]][3])
+    cols = ["traffic"] + names + [f"{names[-1]}  (in mask)", "label"]
+    fig, axs = plt.subplots(len(stems), len(cols), figsize=(3.2 * len(cols), 3.2 * len(stems)), squeeze=False)
+    for r, s in enumerate(stems):
+        X, Y, M, outs = kept[s]
+        mk = M[0].numpy() > 0.5
+        prep = lambda a: (a > thresh).astype(float) if thresh is not None else a
+        maps = [prep(outs[n].numpy()) for n in names]
+        rgb = np.repeat(maps[-1][..., None], 3, axis=-1)
+        rgb[~mk] = UNKNOWN
+        imgs = [X[0].numpy()] + maps + [rgb, Y[0].numpy()]
+        for c, (ax, img) in enumerate(zip(axs[r], imgs)):
+            ax.imshow(img, origin="lower", interpolation="nearest",
+                      **({"cmap": "viridis"} if c == 0 else {} if img.ndim == 3 else {"cmap": "gray", "vmin": 0, "vmax": 1}))
+            if outline and img.ndim == 2:
+                ax.contour(mk, levels=[0.5], colors="red", linewidths=0.5, origin="lower")
+            ax.set_title(f"{s}  traffic" if c == 0 else cols[c], fontsize=9)
+            ax.axis("off")
+    plt.suptitle("whole building, no crop" + ("" if thresh is None else f", walkable if p > {thresh}"), y=1.0)
+    plt.tight_layout()
+    if path is None:
+        plt.show()
+    else:
+        fig.savefig(path, dpi=80, bbox_inches="tight")
+        plt.close(fig)
