@@ -27,3 +27,6 @@ training/ronin/
 
 # Stage-2 crop banks (regenerate with cleanup_data.build_bank)
 training/banks/
+
+# Re-simulated test traces for experiments (regenerate with testing/playing_with_models.ipynb)
+testing/sim_traces_*/

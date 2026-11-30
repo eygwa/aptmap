@@ -1,0 +1,296 @@
+\documentclass{article}
+\usepackage{graphicx} % Required for inserting images
+\usepackage{hyperref}
+\usepackage{booktabs}
+
+\title{AptMap}
+\author{William Seeley}
+\date{November 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Abstract}
+\begin{itemize}
+  \item (to write last)
+  \item One-line pitch: phone IMU only $\rightarrow$ RoNIN trajectories $\rightarrow$ two-stage GAN (aptgan $\rightarrow$ wallgan) $\rightarrow$ indoor floor plan $\rightarrow$ crowd heat map for finding quiet study spots
+  \item Headline facts so far: drift-aware training is required (clean-trained model collapses on drifted traces); method works at roughly $\le$3--5\,m drift per 10\,min and degrades into hallucination at 10\,m
+  \item TEST (held-out buildings, whole floor, drift 3): pending; all test-set results scrapped until the prob-only wallgan is trained, then every test experiment is re-run once
+\end{itemize}
+
+
+
+\section{Introduction}
+\begin{itemize}
+  \item Project: HushView, class project for \emph{AI in Mobile Compute Environments}, UT Dallas, Fall 2026
+  \item Goal: find a quiet place to study, using only how people already move through a building
+  \item No cameras, beacons, Wi-Fi fingerprinting or building infrastructure: only phone sensors (IMU, magnetometer, barometer)
+  \item Pipeline: phone sensors $\rightarrow$ positioning (RoNIN) $\rightarrow$ floor-plan model $\rightarrow$ crowd heat map (where people settle) $\rightarrow$ study-spot finder (density as a \emph{negative} signal)
+  \item Design goals: zero setup, efficient (compact uploads, heavy models server-side), privacy (only aggregate density, minimum crowd size per zone)
+  \item Scope for the deadline: every part built and demonstrated separately; full-stack app/server not built (``if connected, it would look like this'')
+\end{itemize}
+
+\section{Related Work}
+\begin{itemize}
+  \item RoNIN (Herath et al., ICRA 2020): learned inertial odometry from phone IMU; our positioning stage
+  \item SmallMap (Hong et al., IMWUT 2024): road maps from noisy delivery trajectories with a two-stage cGAN (DualSTGAN); our model architecture and two-stage idea follow it (their stage 2 uses LineGAN, we use our own wallgan)
+  \item CrowdInside (Alzantot \& Youssef, SIGSPATIAL 2012): crowdsourced indoor floor plans from phone traces; closest prior system for the overall goal
+  \item pix2pix (Isola et al., 2017): conditional GAN for image-to-image translation; source of L1/BCE + adversarial loss setup, Adam $\beta_1=0.5$, lr $2\times10^{-4}$, PatchGAN
+  \item CycleGAN (Zhu et al., 2017): ResNet-style generator (residual blocks between down/up sampling) and LR decay schedule we considered
+  \item DCGAN tutorial (PyTorch) and PatchGAN explainer: used as implementation guides for the discriminator
+  \item Candidate stage-2 / future-work directions noted (not used yet): topology-aware losses (clDice), LaMa / Fast Fourier Convolutions for inpainting, vector floor-plan methods (RoomFormer, HEAT, Floor-SP), diffusion / flow matching
+\end{itemize}
+
+\section{Methodology}
+
+\subsection{Sensing and positioning}
+\begin{itemize}
+  \item iOS logging app (Core Motion: accelerometer, gyroscope, magnetometer, barometer; CSV export)
+  \item iPhone data converted to RoNIN's Android conventions (verified 2026-11-10):
+    \begin{itemize}
+      \item accelerations: iOS $g \times -9.80665$ $\rightarrow$ m/s$^2$; face-up phone gives $\approx +9.8$ on $z$
+      \item device-motion quaternion maps device $\rightarrow$ world directly (like Android game rotation vector, no inversion); checked with a tilted pose (median error 0.29 vs.\ 12.2 m/s$^2$ inverted)
+      \item resampled 100\,Hz $\rightarrow$ 200\,Hz (SLERP for quaternions)
+    \end{itemize}
+  \item Stock RoNIN (ResNet) running on recorded walks (testbench\_ronin)
+  \item Sampling-rate test (decimate 100\,Hz, upsample to 200\,Hz, compare to full rate): 100\,Hz $\approx$ 200\,Hz (max $\sim$0.3\,m); 50\,Hz $<$1\,m over 6\,min; 25\,Hz sometimes fails on aimless walking; $\le$12.5\,Hz dropped. Conclusion: 50\,Hz mostly usable
+  \item Planned deployment architecture: on-device step-based dead reckoning for live position; server runs RoNIN and sends corrections
+\end{itemize}
+
+\subsection{Synthetic floor plans}
+\begin{itemize}
+  \item 18 real library floor plans found online (sources in references), hand-traced to JSON: outline, interior walls/obstacles (shelves, cores, rooms), single door at $(0,0)$ facing $+y$, POIs with weights and dwell times, scale in m/px
+  \item One door per building assumed
+  \item make\_variants.py: 280 variants of the parents (interior edits: shelves, doorways, partitions, closed rooms; whole-building: mirror, stretch, new entrance; POI reshuffle); checks reject unreachable POIs, aisles $<$0.9\,m
+  \item Total 298 plans; label grid 0.1\,m walkable/wall
+\end{itemize}
+
+\subsection{Commuter simulation}
+\begin{itemize}
+  \item Each commuter enters at the door, walks between POIs with A* on the walkable grid, dwells, eventually leaves; first destination cannot be the door
+  \item Walking speed: clipped normal, mean 1.34\,m/s, sd 0.37, range [0.5, 2.2], drawn once per commuter (walking-speed source in references)
+  \item 10\,Hz ticks, 1\,min to 3\,h per commuter; collision checks against walls/obstacles
+  \item 100 or 250 commuters per plan file (the 18 originals and some variants have 250); saved raw (no drift) traces only: 298 files, $\sim$459\,MB, $\sim$10\,h to generate
+\end{itemize}
+
+\subsection{Drift model}
+\begin{itemize}
+  \item Random walk added at load time, redrawn every example: per-10\,Hz-step $\sigma = \mathrm{err}_{10\min}/\sqrt{6000}$, zero while standing still
+  \item err$_{10\min}$ = s.d.\ of position error after 10\,min of walking; not a ceiling; grows with $\sqrt{t}$ (e.g.\ err\,=\,3 $\rightarrow$ $\sim$9\,m after 90\,min)
+  \item RoNIN paper reports $\sim$0.3\,m per 10\,m ground-truth-level drift; used as a lower bound when choosing levels
+\end{itemize}
+
+\subsection{Rasterization (model input)}
+\begin{itemize}
+  \item 0.2\,m/px, 256$\times$256 crops (51.2\,m), centered on a random walked point; random left-right mirror
+  \item 5 input channels: traffic (log1p distinct traces per cell), coverage, $\cos 2\theta$ and $\sin 2\theta$ (axis of travel, averaged over moving samples; $2\theta$ so two-way corridors do not cancel), dwell (log1p seconds still; still = speed $<$ 0.2\,m/s)
+  \item Label: 0.1\,m walkable grid downsampled with ``any sub-cell walkable'' (``any sub-cell wall'' closed doorways and put 5--12\% of traces on walls)
+  \item Loss mask: within 2.5\,m of the raw (undrifted) traces; only weights the loss, never an input
+  \item Each training example: random number of commuters $k \in [5, \mbox{all in file}]$, fresh drift draw
+\end{itemize}
+
+\subsection{Stage 1: aptgan (traces $\rightarrow$ walkable map)}
+\begin{itemize}
+  \item Generator (ResNet-style, following SmallMap): 7$\times$7 stem (added beyond the paper's spec), 2 stride-2 down blocks (256$\rightarrow$64), 6 residual blocks, 2 transposed-conv up blocks, 7$\times$7 head; InstanceNorm + ReLU; 7.8M params; receptive field $\sim$120\,px ($\pm$12\,m)
+  \item Discriminator: conditional PatchGAN, input = 5 trace channels + map, InstanceNorm, LeakyReLU 0.2, output 30$\times$30 patch logits (70\,px patches); 2.8M params
+  \item Loss: $\lambda \cdot$ masked BCE ($\lambda=50$) + wall-class Dice + adversarial (BCE with logits) once the GAN is switched on (epoch 10)
+  \item Adam lr $2\times10^{-4}$, betas (0.5, 0.999); exponential LR decay (0.95 then 0.97/epoch); D at half lr in later runs; D schedule only steps while D trains
+  \item D fixes tried (dfix run): Gaussian noise (0.1) on maps D sees (hides ``real labels are exactly 0/1''), D only sees inside the loss mask
+\end{itemize}
+
+\subsection{Stage 2: wallgan (noisy walkable map $\rightarrow$ clean floor plan)}
+\begin{itemize}
+  \item Task is denoising/completion: close wall gaps, restore lost obstacles, remove false walls
+  \item Same generator/discriminator; input = stage-1 probability map only (1 channel); D sees (input map, output map)
+  \item \textbf{Bug found 2026-11-29 (first wallgan, now discarded):} input was 3 channels (stage-1 map, loss mask, traffic), and the mask was built from raw (pre-drift) traces, i.e.\ true positions. At inference that leaks ground truth (a 2.5\,m outline of where people really walked). With an honest mask from drifted traces the leaky model scored test mIoU 0.448 / wall IoU 0.149, below aptgan alone (0.512 / 0.310) $\Rightarrow$ its apparent gain came from the leak. All its results were deleted. Lesson: every model input must be computable from what a phone reports; the raw mask is fine only as a loss weight and as the scoring region
+  \item Training data from two precomputed banks of 256$\times$256 crops (20 per plan, 4\,200 per bank), one source chosen per batch (70/30):
+    \begin{itemize}
+      \item real aptgan output on training plans, drift err $\in$ [4, 6]
+      \item corrupted ground truth (corrupt()): drop small obstacles, punch gaps, add false walls, smooth warp (2--5\,px), heavy blur, squash toward 0.5, low-frequency blotches, garbage outside the mask (halo / dark / grey), bottom-row stripe artifact. (Outside-mask garbage is shaped by the raw mask: training-only input, so not a test-time leak, but it is less realistic)
+    \end{itemize}
+  \item corrupt() calibrated against real aptgan output on val (mean p on walls 0.53, on walkable 0.80, pixel error 0.21, false walls/walls 0.50); strength 1.5--2.75 matches; texture still blobbier than real
+  \item aptgan output on its own training plans only $\sim$25\% cleaner than on val (pixel error 0.145 vs.\ 0.195), so real outputs on train plans are usable stage-2 training data
+  \item Val: real aptgan output on val plans at err 3 only; ``do-nothing'' baseline = thresholded aptgan input (val mIoU 0.555 at thresh 0.5)
+  \item Augmentation: random 90$^\circ$ rotations + flips
+  \item Training: ep11 aptgan bank + corrupt bank (70/30 per batch), 30 epochs $\times$ 300 batches of 8, lr $2\times10^{-4}$ with 0.95/epoch decay, D at half lr, GAN from epoch 5, D noise 0.1 + D mask on; masked BCE ($\lambda=50$) + wall Dice + adversarial loss
+  \item Inference: traces $\rightarrow$ aptgan $\rightarrow$ aptgan prob $\rightarrow$ wallgan; final map should be cut to the walked area (outside is untrained)
+\end{itemize}
+
+\section{Experiments}
+\begin{itemize}
+  \item Split by parent building, never by variant: VAL = \{05, 08, 12, 15\}, TEST = \{03, 13, 16, 18\}; train = 10 parents, 210 files; val 44, test 44
+  \item Val used for every decision (checkpoints, drift choice, model choice); TEST used once at the end
+  \item Metric: walkable IoU and wall IoU inside the loss mask, pixels pooled per parent, mIoU = mean over parents of (walk + wall)/2
+  \item Walkable IoU is near-trivial ($\sim$75\% of masked pixels are walkable) $\rightarrow$ wall IoU is the informative number
+  \item Bookkeeping per run: config.json (all args, git hash), copy of data code, metrics.csv every epoch, samples, last/best/best\_gan checkpoints
+  \item Runs so far (stage 1):
+    \begin{itemize}
+      \item no\_err: clean traces, 100 epochs, per\_plan 1, gan\_start 10 (sanity run)
+      \item drift\_03 / drift\_05 / drift\_10: 40 epochs, per\_plan 4, $\gamma=0.97$
+      \item drift\_4.5\_val3 (train err 4.5, validate at 3, D at half lr): run twice (one cut off at epoch 20); 30-epoch ceiling
+      \item drift\_4.5\_dfix: same + D noise and D mask
+    \end{itemize}
+  \item Cross-drift matrix: every model's best checkpoint evaluated on val at test drift 0, 3, 5, 10
+  \item Stage 2: first wallgan (20261128\_113313) discarded (input leak, see Methodology); prob-only retrain \texttt{runs/wallgan\_probonly/20261129\_201705} (30 epochs, $\sim$3.7\,h awake; laptop sleep pauses and resumes training fine)
+  \item End-to-end evaluation: traces $\rightarrow$ aptgan $\rightarrow$ wallgan on the same val examples at each drift (256 crops); aptgan row reproduces the cross-drift matrix exactly (sanity check)
+  \item Decision threshold: walkable if $p >$ thresh, so higher keeps more walls; aptgan prefers 0.6 on val (0.577 @3, 0.559 @5); wallgan threshold to be re-swept on val after retraining
+  \item TEST protocol (run once, 2026-11-28): whole building, no crop (padded to a multiple of 4), drift err 3, all simulated commuters in each file, seeded drift; 44 test plans; pixels pooled per parent building as on val
+  \item Whole-building (no-crop) inference matched crop scores on val, so it is safe (re-check with the new wallgan)
+  \item Practical issues hit: 16\,GB machine swaps heavily with 12 DataLoader workers; Jupyter shows ``kernel status unknown'' while training continues; monitor progress via files
+\end{itemize}
+
+\section{Results and Eval}
+\begin{itemize}
+  \item Clean-trace sanity run: val mIoU 0.675 (wall 0.50) at epoch 30; GAN switch-on raised wall IoU 0.31 $\rightarrow$ 0.44; overfits after $\sim$30
+  \item Cross-drift matrix, mIoU (rows = train drift, cols = test drift):
+\end{itemize}
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+train $\backslash$ test & 0 & 3 & 5 & 10 \\
+\midrule
+no\_err      & 0.675 & 0.444 & 0.413 & 0.399 \\
+drift\_03    & 0.550 & 0.552 & 0.476 & 0.410 \\
+drift\_05    & 0.545 & 0.562 & 0.533 & 0.441 \\
+drift\_4.5\_val3 (ep 11) & 0.546 & 0.568 & 0.539 & 0.442 \\
+drift\_4.5\_val3 repeat (ep 5) & 0.544 & 0.561 & 0.513 & 0.427 \\
+drift\_4.5\_dfix (ep 3)  & 0.552 & 0.560 & 0.511 & 0.420 \\
+drift\_4.5\_dfix best\_gan (ep 11) & 0.553 & 0.558 & 0.520 & 0.437 \\
+drift\_10    & 0.457 & 0.504 & 0.519 & 0.495 \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.5em}
+Wall IoU:
+
+\begin{tabular}{lcccc}
+\toprule
+train $\backslash$ test & 0 & 3 & 5 & 10 \\
+\midrule
+no\_err      & 0.502 & 0.100 & 0.043 & 0.016 \\
+drift\_03    & 0.308 & 0.295 & 0.151 & 0.030 \\
+drift\_05    & 0.321 & 0.329 & 0.263 & 0.089 \\
+drift\_4.5\_val3 (ep 11) & 0.321 & 0.343 & 0.276 & 0.091 \\
+drift\_4.5\_val3 repeat (ep 5) & 0.297 & 0.318 & 0.223 & 0.062 \\
+drift\_4.5\_dfix (ep 3)  & 0.313 & 0.315 & 0.214 & 0.047 \\
+drift\_4.5\_dfix best\_gan (ep 11) & 0.340 & 0.330 & 0.244 & 0.079 \\
+drift\_10    & 0.185 & 0.250 & 0.264 & 0.190 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{itemize}
+  \item Clean-trained model collapses on drift (wall 0.50 $\rightarrow$ 0.10 at drift 3): drift-aware training is necessary
+  \item Training at 3--5 clearly beats 0 or 10 at test drift 3; training slightly above the test drift helps robustness (4.5/5 hold up at test 5)
+  \item Run-to-run noise (two identical 4.5 configs): up to $\sim$0.03 mIoU and $\sim$0.05 wall IoU $\rightarrow$ 3 vs.\ 4.5 vs.\ 5 is within noise; do not claim 4.5 is best
+  \item 4.5 runs selected their checkpoint on val at drift 3, so their test-3 numbers are slightly optimistic
+  \item Drift 10 outputs are mostly hallucination (visual check); convention: train at $\sim$4.5--5, assume real data at $\sim$3
+  \item Every run peaks early (epochs 3--11) then val BCE rises: overfitting with only 10 training buildings
+  \item GAN: small, consistent wall gain ($\sim$+0.02) right after switch-on (epoch-11 checkpoints beat pre-GAN ones in all columns), then D overpowers G (D loss $\rightarrow$ $\sim$0.1, adv $\rightarrow$ 4--5) and the gain fades
+  \item Why GAN helps little under drift: blurry predictions are IoU-optimal under positional uncertainty; GAN forces committed sharp walls that are often misplaced; D can shortcut on binary labels vs.\ soft outputs; D also judged outside the mask (pushes hallucination); only $\sim$2k adversarial steps
+  \item D fixes (noise + mask) delayed D winning by a few epochs but did not change final numbers
+  \item Pre-GAN checkpoints can predict $\sim$0.7 walkable everywhere outside the mask (unsupervised region); GAN teaches ``no building'' outside
+  \item aptgan output artifact: horizontal stripes along the bottom rows of every crop (likely transposed conv / edge padding)
+  \item Selected stage-1 model: drift\_4.5\_val3 epoch 11 (``ep11''); epoch-3 dfix checkpoint kept as alternative (``ep3'') to compare as stage-2 input
+  \item Pixel-exact IoU on 1--2\,px walls disagrees with visual judgement (favors blur); tolerance-based boundary F-score considered
+\end{itemize}
+
+\subsection{Stage 2 (wallgan), val}
+\begin{itemize}
+  \item Pending: prob-only wallgan retrain. Must beat the do-nothing baseline (aptgan input alone, val mIoU 0.555 at thresh 0.5) to be worth keeping
+  \item Then: threshold sweep on val, cross-drift rows (0/3/5/10), whole-building check
+\end{itemize}
+
+\subsection{TEST (final, run once)}
+\begin{itemize}
+  \item All earlier test results scrapped (the leaky wallgan was involved); re-run once the prob-only wallgan is final
+  \item Protocol (fixed before running): whole building, no crop, drift err 3, all 250 commuters per file, seeded drift, 44 test plans, pixels pooled per parent; report aptgan alone and aptgan + wallgan at the val-chosen threshold, plus wall IoU per test building
+\end{itemize}
+
+\section{Case Study}
+\begin{itemize}
+  \item Held-out, hand-made floor plan of the UT Dallas library (kept separate, like the test set)
+  \item Plan: label it, simulate commuters, run aptgan $\rightarrow$ wallgan, visualize learning over time (map improving as traces accumulate), then build a sped-up live crowd heat map from the simulated traces
+  \item Optional: one real RoNIN recording through stage 1 as a qualitative figure; one closed-loop walk ($\sim$10\,min, start = end) to measure real drift and check the err\,$\approx$\,3 assumption
+\end{itemize}
+
+\subsection{Bouncer hypothesis (frozen models, test set)}
+\begin{itemize}
+  \item Question: does better coverage give a better map? A* commuters take optimal paths between circular POIs, so corners and dead ends are never walked
+  \item Three conditions per test plan (44 plans), identical first 250 commuters and identical drift (paired):
+    \begin{itemize}
+      \item control: 250 commuters
+      \item control\_plus: 250 + 25 extra commuters ($\sim$2{,}000 extra walking min per plan)
+      \item experimental: 250 + 25 bouncers (15 min each, straight lines, random new heading on each wall hit, never stop; 375 extra walking min)
+    \end{itemize}
+  \item Scoring: each condition runs on its own traces; scored in fixed regions (union of all walked masks, control's own mask, area only the extras reached), for aptgan alone and aptgan + wallgan
+  \item Open question: bouncers add coverage but may add stage-1 noise near walls and gaps (motion unlike training commuters); whether stage 2 can denoise that into a net gain is what the re-run tests
+  \item Results: pending re-run with the prob-only wallgan
+\end{itemize}
+
+\subsection{Learning over time (how many walkers does a map need?)}
+\begin{itemize}
+  \item Nested subsets of each test plan's 250 commuters (first $k$ of a fixed shuffle; each person keeps the same drift at every $k$), $k \in$ \{5, 10, 25, 50, 75, 100, 150, 200, 250\}, whole building, drift 3, 44 test plans
+  \item Scored inside the walked mask at $k{=}250$ (fixed region, comparable across $k$), plus share of walkable floor walked
+  \item Outputs: graph (aptgan vs.\ wallgan vs.\ $k$), side-by-side render at $k \in$ \{5, 25, 50, 100, 250\}, crossfade gifs for the presentation
+  \item Results: pending re-run with the prob-only wallgan
+\end{itemize}
+
+\section{Discussion}
+\begin{itemize}
+  \item Requirement statement: method needs dead-reckoning error of roughly $\le$3\,m per 10\,min of walking; beyond $\sim$5 output is mostly hallucination
+  \item Real RoNIN drift level not yet measured (most important missing number)
+  \item Limitations: synthetic training data only; 10 training buildings (early overfitting); one door per building; single floor; IoU metric penalizes small offsets on thin walls; synthetic corruption texture differs from real stage-1 output; dense shelving (aisles narrower than drift) is not recovered; output outside the trace mask is meaningless
+  \item Stage-1 tuning stopped: all stage-1 variants land within run-to-run noise
+  \item Why two stages: stage 1 gives a calibrated blurry estimate; committing to clean walls belongs in stage 2
+  \item Future work: real recordings and RoNIN fine-tuning (ARKit poses as ground truth), multi-floor with barometer, multi-user drift reduction, low-rate network pipeline, diffusion for stage 2, vector floor-plan output, topology-aware losses, tolerance-based wall metric, fixing aptgan's edge stripes
+\end{itemize}
+
+\section{Refrences}
+\begin{itemize}
+  \item S.\ Herath, H.\ Yan, Y.\ Furukawa. ``RoNIN: Robust Neural Inertial Navigation in the Wild: Benchmark, Evaluations, and New Methods.'' ICRA 2020. \url{https://doi.org/10.1109/ICRA40945.2020.9196860}; arXiv \url{https://arxiv.org/abs/1905.12853}; project \url{https://ronin.cs.sfu.ca/}; code \url{https://github.com/Sachini/ronin}; dataset/weights \url{https://doi.org/10.20383/102.0543}
+  \item Z.\ Hong, H.\ Wang, Y.\ Ding, G.\ Wang, T.\ He, D.\ Zhang. ``SmallMap: Low-cost Community Road Map Sensing with Uncertain Delivery Behavior.'' IMWUT 2024. \url{https://doi.org/10.1145/3659596}
+  \item M.\ Alzantot, M.\ Youssef. ``CrowdInside: Automatic Construction of Indoor Floorplans.'' ACM SIGSPATIAL 2012. \url{https://arxiv.org/abs/1209.3794}
+  \item P.\ Isola, J.-Y.\ Zhu, T.\ Zhou, A.\ A.\ Efros. ``Image-to-Image Translation with Conditional Adversarial Networks'' (pix2pix). CVPR 2017. \url{https://arxiv.org/abs/1611.07004}
+  \item J.-Y.\ Zhu, T.\ Park, P.\ Isola, A.\ A.\ Efros. ``Unpaired Image-to-Image Translation using Cycle-Consistent Adversarial Networks'' (CycleGAN). ICCV 2017. \url{https://arxiv.org/abs/1703.10593}; code \url{https://github.com/junyanz/pytorch-CycleGAN-and-pix2pix}
+  \item PyTorch DCGAN tutorial (discriminator guide). \url{https://docs.pytorch.org/tutorials/beginner/dcgan_faces_tutorial.html}
+  \item ``Understanding PatchGAN'' (Medium). \url{https://sahiltinky94.medium.com/understanding-patchgan-9f3c8380c207}
+  \item PyTorch docs, adjusting the learning rate (schedulers). \url{https://pytorch.org/docs/stable/optim.html#how-to-adjust-learning-rate}
+  \item Pedestrian walking speed distribution (mean 1.34\,m/s), ResearchGate figure. \url{https://www.researchgate.net/figure/The-walking-speed-of-pedestrians-is-distributed-normally-with-an-estimated-mean-of-134_fig4_286071735}
+  \item Floor-plan sources (training\_sets 01--18, from training/source\_images.txt):
+    \begin{enumerate}
+      \item \url{https://www.library.upenn.edu/floor-plans/fine-arts/first-floor}
+      \item \url{https://online.visual-paradigm.com/diagrams/templates/floor-plan/library-floor-plan/}
+      \item \url{https://online.visual-paradigm.com/diagrams/templates/floor-plan/library-floor-plan/}
+      \item \url{https://www.cmich.edu/research/cmu-library/spaces/floor-plans}
+      \item \url{https://jolietlibrary.org/2022/08/16/floor-plans/}
+      \item \url{https://www.elon.edu/u/library/about/belk-library-maps/}
+      \item \url{https://www.library.vanderbilt.edu/about/floor-plans/}
+      \item \url{https://www.library.vanderbilt.edu/about/floor-plans/}
+      \item \url{https://library.appstate.edu/spaces/floor-plans/}
+      \item \url{https://www.hartford.edu/academics/library/about-us/floor-plans.aspx}
+      \item \url{https://www.newportbeachlibrary.org/about/hours-and-locations/central-library/central-library-floorplan}
+      \item \url{https://www.mesacc.edu/library/about-library/spaces-book-drops/floor-plan-southern-dobson}
+      \item \url{https://www.port.ac.uk/sites/default/files/media/images/m169_2d9b8_custom_1.png}
+      \item \url{https://library.indianapolis.iu.edu/library-mapsL3}
+      \item \url{https://lib.nmu.edu/about/library-map}
+      \item \url{https://calisphere.org/item/ark:/28722/bk000119m9j/}
+      \item \url{https://www.radford.edu/libraries/about/visit.html}
+      \item \url{https://picryl.com/media/second-floor-plan-widener-memorial-library-harvard-university-fig-161}
+    \end{enumerate}
+  \item Mentioned as future-work candidates (not used): clDice (Shit et al., CVPR 2021); LaMa (Suvorov et al., WACV 2022); RoomFormer (Yue et al., CVPR 2023); HEAT; Floor-SP
+\end{itemize}
+
+\section{Appendix}
+\begin{itemize}
+  \item Run folders: training/runs/\textless experiment\textgreater/\textless timestamp\textgreater/ (config.json, metrics.csv, samples/, best.pt, best\_gan.pt, last.pt)
+  \item Cross-drift results: training/runs/cross\_drift\_val.csv
+  \item Final models: aptgan = training/runs/drift\_4.5\_val3/20261127\_194724/best.pt (epoch 11); wallgan = pending (prob-only retrain in training/runs/wallgan\_probonly/20261129\_201705)
+  \item Test results: training/runs/test\_final/ (per-plan, per-building, summary CSVs; renders)
+  \item Code: training/rasterize.py (drift, channels, labels, crops, dataset), training/cleanup\_data.py (corrupt(), stage-2 banks, loaders, validation, end-to-end and whole-building eval), training/models.py (Generator, Discriminator, load\_generator), training/make\_variants.py (plan variants), notebooks data\_generation.ipynb (aptgan) and testbench\_cleanup.ipynb (wallgan)
+  \item Figures to make: channel visualization (rasterize\_check.png), cross-drift heatmap, render comparisons per drift, corrupt vs.\ real aptgan, wallgan before/after, learning-over-time on the library
+\end{itemize}
+
+\end{document}
