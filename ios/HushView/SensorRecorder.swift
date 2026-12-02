@@ -38,6 +38,8 @@ final class SensorRecorder {
     private(set) var currentSessionURL: URL?
     private(set) var live = LiveReadings()
     private(set) var sampleCounts: [String: Int] = [:]
+    /// 0-based row indices into device_motion.csv (excluding header) where "mark rest" was pressed.
+    private(set) var restTicks: [Int] = []
     var sampleRateHz: Double = 100
     var errorMessage: String?
 
@@ -92,6 +94,7 @@ final class SensorRecorder {
         startUptime = ProcessInfo.processInfo.systemUptime
         currentSessionURL = dir
         sampleCounts = [:]
+        restTicks = []
         live = LiveReadings()
         isRecording = true
         UIApplication.shared.isIdleTimerDisabled = true // keep screen on; sensors pause when locked
@@ -126,6 +129,13 @@ final class SensorRecorder {
         writers = [:]
         isRecording = false
         UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    /// Records the current device_motion tick (index of the latest written row).
+    func markRest() {
+        guard isRecording, let w = writers["device_motion"] else { return }
+        // rowCount is mutated on the sensor queue; a one-sample-stale read is fine here.
+        restTicks.append(max(w.rowCount - 1, 0))
     }
 
     // MARK: - Sensors
@@ -293,6 +303,8 @@ final class SensorRecorder {
             "time_note": "Column t in every CSV is seconds since boot. Unix time = t + time_offset.",
             "attitude_reference_frame": "xArbitraryCorrectedZVertical",
             "sample_counts": sampleCounts,
+            "rest_ticks": restTicks,
+            "rest_ticks_note": "0-based row indices into device_motion.csv (header excluded) where Mark rest was pressed.",
             "units": [
                 "acc / user_acc / grav": "m/s^2",
                 "gyro / rot": "rad/s",
@@ -306,6 +318,9 @@ final class SensorRecorder {
         ]
         if let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: dir.appending(path: "meta.json"))
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: restTicks) {
+            try? data.write(to: dir.appending(path: "rest_ticks.json"))
         }
     }
 }
