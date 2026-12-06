@@ -1,0 +1,38 @@
+{
+ "w=0.0": {
+  "new9_within2m_of_other_new": 0.654,
+  "new9_p75_to_other_new_m": 2.82,
+  "new9_within2m_of_old17": 0.833,
+  "compass_traces": 9,
+  "used_compass": false
+ },
+ "w=0.5": {
+  "new9_within2m_of_other_new": 0.61,
+  "new9_p75_to_other_new_m": 3.09,
+  "new9_within2m_of_old17": 0.801,
+  "compass_traces": 9,
+  "used_compass": true,
+  "walkin_offset_deg": -101.7,
+  "line_vs_compass_sd_deg": 14.9
+ },
+ "w=1.0": {
+  "new9_within2m_of_other_new": 0.681,
+  "new9_p75_to_other_new_m": 2.46,
+  "new9_within2m_of_old17": 0.776,
+  "compass_traces": 9,
+  "used_compass": true,
+  "walkin_offset_deg": -101.7,
+  "line_vs_compass_sd_deg": 14.9
+ },
+ "compass_minus_linefit_deg_per_new_trace": [
+  -18.9,
+  29.8,
+  -7.9,
+  9.2,
+  3.7,
+  3.5,
+  -1.2,
+  -23.4,
+  5.6
+ ]
+}

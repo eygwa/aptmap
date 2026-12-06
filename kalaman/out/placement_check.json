@@ -1,0 +1,41 @@
+{
+ "no_kalman": {
+  "nn_median_m": 1.05,
+  "nn_p75_m": 2.86,
+  "frac_within_2m_of_another_walk": 0.645,
+  "area_1m_cells_m2": 1054,
+  "best_path_in_core_frac": 0.02,
+  "best_placement(dx,dy,rot,px/m)": [
+   8.0,
+   -2.0,
+   -12.0,
+   15
+  ]
+ },
+ "compass": {
+  "nn_median_m": 1.09,
+  "nn_p75_m": 2.47,
+  "frac_within_2m_of_another_walk": 0.681,
+  "area_1m_cells_m2": 1040,
+  "best_path_in_core_frac": 0.039,
+  "best_placement(dx,dy,rot,px/m)": [
+   8.0,
+   -8.0,
+   -12.0,
+   15
+  ]
+ },
+ "kalman": {
+  "nn_median_m": 1.08,
+  "nn_p75_m": 2.78,
+  "frac_within_2m_of_another_walk": 0.664,
+  "area_1m_cells_m2": 1049,
+  "best_path_in_core_frac": 0.038,
+  "best_placement(dx,dy,rot,px/m)": [
+   8.0,
+   -8.0,
+   -12.0,
+   15
+  ]
+ }
+}

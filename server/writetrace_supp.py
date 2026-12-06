@@ -1,6 +1,7 @@
 """Helpers for the /write_trace route: parsing the request body and saving traces."""
 import io
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +9,20 @@ import pandas as pd
 
 from hushview_data import Session
 
-TRACES_PATH = Path(__file__).parent / "traces.npz"
+# HUSHVIEW_TRACES / HUSHVIEW_RAW override these (used for smoke tests against a scratch copy)
+TRACES_PATH = Path(os.environ.get("HUSHVIEW_TRACES", Path(__file__).parent / "traces.npz"))
+RAW_DIR = Path(os.environ.get("HUSHVIEW_RAW", Path(__file__).parent / "raw_uploads"))  # accepted bodies, gzipped
+
+
+def save_raw(body: bytes, idx: int, name: str) -> Path:
+    """Keep the request body that produced trace idx, so traces can be rebuilt without re-uploading."""
+    import gzip
+    import re
+    RAW_DIR.mkdir(exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name)[:80]
+    path = RAW_DIR / f"trace_{idx:03d}_{safe}.json.gz"
+    path.write_bytes(gzip.compress(body))
+    return path
 
 DEVICE_MOTION_COLS = {"t", "qx", "qy", "qz", "qw",
                       "rot_x", "rot_y", "rot_z",
@@ -106,8 +120,12 @@ def insert_pauses(t: np.ndarray, pos: np.ndarray, rest_t: np.ndarray | None, hz:
     return np.concatenate(t_parts), np.concatenate(p_parts), pauses
 
 
-def append_trace(t: np.ndarray, pos: np.ndarray) -> int:
+def append_trace(t: np.ndarray, pos: np.ndarray, north: float | None = None) -> int:
     """Add one trace to traces.npz as trace_<i>_t / trace_<i>_pos and return its index i.
+
+    north: compass north angle in the trace's RoNIN frame (heading_supp.compass_north), saved as
+    trace_<i>_north. Traces without one (older uploads, no magnetometer) have no _north key and are
+    aligned by the door line fit alone.
 
     npz files can't be appended in place, so this loads what's there and rewrites the file.
     """
@@ -119,6 +137,8 @@ def append_trace(t: np.ndarray, pos: np.ndarray) -> int:
     i = sum(k.endswith("_pos") for k in existing)
     existing[f"trace_{i}_t"] = t
     existing[f"trace_{i}_pos"] = pos
+    if north is not None:
+        existing[f"trace_{i}_north"] = np.float64(north)
 
     # Write to a temp file and swap it in, so a crash mid-write can't corrupt the saved traces.
     tmp = TRACES_PATH.with_suffix(".tmp.npz")

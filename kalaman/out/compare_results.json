@@ -1,0 +1,29 @@
+{
+ "no_kalman": {
+  "path_m": 1187.6,
+  "path_in_core_frac": 0.154,
+  "core_mean_prob": 0.8744348287582397,
+  "core_walkable": 0.9533880017263703,
+  "ring_mean_prob": 0.7661410570144653,
+  "ring_walkable": 0.843520651416939,
+  "core_on_canvas_m2": 556.08
+ },
+ "compass": {
+  "path_m": 1187.6,
+  "path_in_core_frac": 0.185,
+  "core_mean_prob": 0.8102066516876221,
+  "core_walkable": 0.9064078510607592,
+  "ring_mean_prob": 0.785786509513855,
+  "ring_walkable": 0.8850070983272638,
+  "core_on_canvas_m2": 554.32
+ },
+ "kalman": {
+  "path_m": 1187.6,
+  "path_in_core_frac": 0.189,
+  "core_mean_prob": 0.8082035183906555,
+  "core_walkable": 0.8990451199066988,
+  "ring_mean_prob": 0.7913287281990051,
+  "ring_walkable": 0.896979571374859,
+  "core_on_canvas_m2": 548.7600000000001
+ }
+}

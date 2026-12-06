@@ -7,19 +7,21 @@ walked. We cut each trace at the point where it leaves the consensus for good, a
 that barely agree with anyone at all.
 
     support(i, point)  = how many OTHER traces pass within RADIUS_M of that point
-    supported          = support >= MIN_OTHERS
+    supported          = support >= MIN_OTHERS_FRAC of the other traces (at least 1)
     cut point          = earliest point after which < TAIL_FRAC of the remaining path is supported
                          (only if that tail is at least MIN_TAIL_M long)
     drop               = kept part shorter than MIN_KEEP_M, or < MIN_TRACE_FRAC supported overall
 
-Rounds: trimming a freak trace also removes its (false) support for others, so this repeats a
-few times on the trimmed set until nothing changes.
+Rounds: a dropped trace no longer lends (false) support to the others, so this repeats until
+nothing changes. Support always comes from the WHOLE of every not-dropped trace: counting only the
+kept parts made trims cascade (each cut tail removed support from the rest until nothing was left).
+Every trace, dropped or not, is re-judged each round, so a drop can be undone.
 
 Everything is weighted by metres walked, so the inserted rest pauses (repeated positions) don't
 count as lots of agreeing or disagreeing points.
 
 Known limit: a part of the space that only ONE trace ever visited has no support by definition and
-gets cut. Lower MIN_OTHERS / raise RADIUS_M if real one-off areas are being lost.
+gets cut. Lower MIN_OTHERS_FRAC / raise RADIUS_M if real one-off areas are being lost.
 """
 from __future__ import annotations
 
@@ -28,13 +30,14 @@ from scipy.ndimage import distance_transform_edt
 
 from rasterize import RES, to_cells
 
-RADIUS_M = 2.0        # another trace within this distance counts as agreeing
-MIN_OTHERS = 2        # this many other traces nearby -> point is supported
+RADIUS_M = 1.0          # another trace within this distance counts as agreeing
+MIN_OTHERS_FRAC = 0.1   # this share of the other traces nearby -> point is supported (min 1)
 TAIL_FRAC = 0.25      # cut where the rest of the trace is less than this supported
 MIN_TAIL_M = 10.0     # don't cut off tails shorter than this (end-of-walk noise)
 MIN_KEEP_M = 10.0     # drop a trace whose kept part is shorter than this
 MIN_TRACE_FRAC = 0.3  # drop a trace whose kept part is less than this supported
-ROUNDS = 4
+MIN_TRACES = 8        # fewer traces than this: too sparse to call anything "consensus", don't trim
+ROUNDS = 12            # max; stops as soon as nothing changes (27 traces settle in ~7)
 
 
 def _canvas(traces, margin=RADIUS_M + 1):
@@ -83,49 +86,62 @@ def cut_index(tr, supported, tail_frac=TAIL_FRAC, min_tail_m=MIN_TAIL_M) -> int:
     return int(bad[0]) if len(bad) else len(tr)
 
 
-def trim_traces(traces, radius=RADIUS_M, min_others=MIN_OTHERS, rounds=ROUNDS,
+def min_others_for(n_traces: int, frac: float = MIN_OTHERS_FRAC) -> int:
+    """other traces needed nearby for a point to count as supported"""
+    return max(1, int(round(frac * (n_traces - 1))))
+
+
+def trim_traces(traces, radius=RADIUS_M, min_others_frac=MIN_OTHERS_FRAC, rounds=ROUNDS,
                 min_keep_m=MIN_KEEP_M, min_trace_frac=MIN_TRACE_FRAC):
     """Trim/drop drifted traces against the consensus of the others.
 
     Returns (kept, report):
         kept    list of trimmed (T', 2) arrays, in the original order, dropped ones left out
-        report  one dict per input trace: index, kept_m, total_m, support (fraction of kept path
-                with >= min_others other traces nearby), status ("kept" / "trimmed" / "dropped")
+        report  one dict per input trace: index, status ("kept" / "trimmed" / "dropped"),
+                kept_m, total_m, support (fraction of the kept path that is supported)
     """
-    keep_n = [len(t) for t in traces]          # points kept per trace
+    n = len(traces)
+    if sum(len(t) > 1 for t in traces) < MIN_TRACES:
+        kept = [t for t in traces if len(t) > 1]
+        return kept, [{"index": i, "status": "kept" if len(t) > 1 else "dropped",
+                       "kept_m": round(float(_step_m(t).sum()), 1) if len(t) > 1 else 0.0,
+                       "total_m": round(float(_step_m(t).sum()), 1), "support": None}
+                      for i, t in enumerate(traces)]
+    keep_n = [len(t) for t in traces]
     alive = [len(t) > 1 for t in traces]
+    frac_sup = [0.0] * n
     for _ in range(rounds):
-        idx = [i for i in range(len(traces)) if alive[i]]
-        if len(idx) < min_others + 1:
+        voters = [i for i in range(n) if alive[i]]
+        if len(voters) < 2:
             break
-        cur = [traces[i][:keep_n[i]] for i in idx]
-        sup = point_support(cur, radius)
-        changed = False
-        for i, t, s in zip(idx, cur, sup):
-            # cut relative to the FULL original trace, so a tail cut in an early round can come back
-            # if the traces that disagreed with it got trimmed later
-            full = traces[i]
-            s_full = np.concatenate([s >= min_others, np.zeros(len(full) - len(t), bool)])
-            k = cut_index(full, s_full)
-            w = _step_m(full[:k])
-            frac = (w * s_full[:k]).sum() / w.sum() if w.sum() > 0 else 0.0
-            ok = w.sum() >= min_keep_m and frac >= min_trace_frac
-            if k != keep_n[i] or ok != alive[i]:
-                changed = True
-            keep_n[i], alive[i] = k, ok
-        if not changed:
+        k_need = min_others_for(len(voters), min_others_frac)
+        # one canvas/mask per trace, counts from the whole of every alive trace
+        origin, shape = _canvas([traces[i] for i in range(n) if len(traces[i]) > 1])
+        masks = {i: _near_mask(traces[i], origin, shape, radius) for i in range(n) if len(traces[i]) > 1}
+        total = np.sum([masks[i] for i in voters], axis=0, dtype=np.int32)
+        new_keep, new_alive = list(keep_n), list(alive)
+        for i, t in enumerate(traces):
+            if len(t) < 2:
+                new_alive[i] = False
+                continue
+            r, c, ok = to_cells(t, origin, shape)
+            others = np.zeros(len(t), np.int32)
+            others[ok] = total[r[ok], c[ok]] - (masks[i][r[ok], c[ok]] if alive[i] else 0)
+            supported = others >= k_need
+            k = cut_index(t, supported)
+            w = _step_m(t[:k])
+            frac_sup[i] = float((w * supported[:k]).sum() / w.sum()) if w.sum() > 0 else 0.0
+            new_keep[i] = k
+            new_alive[i] = w.sum() >= min_keep_m and frac_sup[i] >= min_trace_frac
+        if new_keep == keep_n and new_alive == alive:
             break
+        keep_n, alive = new_keep, new_alive
 
-    # final support numbers on the result
-    idx = [i for i in range(len(traces)) if alive[i]]
-    kept = [traces[i][:keep_n[i]] for i in idx]
-    sup = dict(zip(idx, point_support(kept, radius))) if len(kept) > 1 else {}
+    kept = [traces[i][:keep_n[i]] for i in range(n) if alive[i]]
     report = []
     for i, t in enumerate(traces):
-        total = _step_m(t).sum()
-        w = _step_m(t[:keep_n[i]])
-        frac = float((w * (sup[i] >= min_others)).sum() / w.sum()) if i in sup and w.sum() > 0 else 0.0
         status = "dropped" if not alive[i] else ("trimmed" if keep_n[i] < len(t) else "kept")
-        report.append({"index": i, "status": status, "kept_m": round(float(w.sum()), 1),
-                       "total_m": round(float(total), 1), "support": round(frac, 2)})
+        report.append({"index": i, "status": status,
+                       "kept_m": round(float(_step_m(t[:keep_n[i]]).sum()), 1) if alive[i] else 0.0,
+                       "total_m": round(float(_step_m(t).sum()), 1), "support": round(frac_sup[i], 2)})
     return kept, report

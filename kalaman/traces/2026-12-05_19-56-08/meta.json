@@ -1,0 +1,37 @@
+{
+  "app_version" : "0.1.0",
+  "attitude_reference_frame" : "xArbitraryCorrectedZVertical",
+  "device_axes" : "x right, y toward top of screen, z out of screen",
+  "device_model" : "iPhone17,5",
+  "end_unix" : 1796522339.371443,
+  "requested_rate_hz" : 200,
+  "rest_ticks" : [
+    7630,
+    8387,
+    9212,
+    9924,
+    10582,
+    12067
+  ],
+  "rest_ticks_note" : "0-based row indices into device_motion.csv (header excluded) where Mark rest was pressed.",
+  "sample_counts" : {
+    "accelerometer" : 17127,
+    "barometer" : 159,
+    "device_motion" : 17127,
+    "gyroscope" : 17128,
+    "magnetometer" : 16990
+  },
+  "start_unix" : 1796522168.110184,
+  "system_version" : "iOS 26.6.1",
+  "time_note" : "Column t in every CSV is seconds since boot. Unix time = t + time_offset.",
+  "time_offset" : 1796201009.0391984,
+  "units" : {
+    "acc \/ user_acc \/ grav" : "m\/s^2",
+    "gyro \/ rot" : "rad\/s",
+    "mag \/ mag_cal" : "microtesla",
+    "mag_cal_accuracy" : "-1 uncalibrated, 0 low, 1 medium, 2 high",
+    "pressure_kpa" : "kPa",
+    "rel_altitude_m" : "m, relative to start of recording",
+    "roll \/ pitch \/ yaw" : "rad"
+  }
+}

@@ -7,7 +7,8 @@ import torch
 import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from hushview_data import to_ronin_features, make_windows
-from writetrace_supp import TRACES_PATH, BadRequest, session_from_payload, append_trace, insert_pauses
+from writetrace_supp import TRACES_PATH, BadRequest, session_from_payload, append_trace, insert_pauses, save_raw
+from heading_supp import compass_north
 from drawmap_supp import draw_map
 from heatmap_supp import render_heatmap
 from urllib.parse import urlsplit, parse_qs
@@ -15,6 +16,18 @@ from urllib.parse import urlsplit, parse_qs
 #models and stuff
 from model_resnet1d import ResNet1D, BasicBlock1D, FCOutputModule  # noqa: E402
 from models import Generator
+
+def want_trim(query: dict) -> bool:
+    """?trim=1: cut freak-drift traces against the consensus before mapping (trim_drift.py)"""
+    return query.get('trim', ['0'])[0].lower() in ('1', 'true', 'yes')
+
+
+def trace_query(query: dict) -> tuple[int | None, int]:
+    """?n= and ?start= -> (n or None, start); ValueError (-> 400) if either isn't an integer"""
+    n = int(query['n'][0]) if 'n' in query else None
+    start = int(query['start'][0]) if 'start' in query else 0
+    return n, start
+
 
 class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
 
@@ -67,25 +80,29 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def draw_map(self, query: dict):
-        # Optional ?n=<int>: use only the first n saved traces; no n means all of them.
+        # Optional ?n=<int>: use traces up to (not including) index n; no n means all of them.
+        # Optional ?start=<int>: first trace index to use (default 0), so ?start=17&n=26 is traces[17:26].
+        # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
         try:
-            n = int(query['n'][0]) if 'n' in query else None
-            result = draw_map(self.AptGan, n)
+            n, start = trace_query(query)
+            result = draw_map(self.AptGan, n, trim=want_trim(query), start=start)
         except ValueError as e:
             self.send_json(400, {"error": str(e)})
             return
-        print(f"drew map from {result['n']} traces -> aptgans/{result['npz']}")
+        print(f"drew map from traces {result['start']}-{result['n'] - 1} -> aptgans/{result['npz']}")
         self.send_json(200, result)
 
     def render_heatmap(self, query: dict):
-        # Optional ?n=<int>: use only the first n saved traces; no n means all of them.
+        # Optional ?n=<int>: use traces up to (not including) index n; no n means all of them.
+        # Optional ?start=<int>: first trace index to use (default 0), so ?start=17&n=26 is traces[17:26].
+        # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
         try:
-            n = int(query['n'][0]) if 'n' in query else None
-            result = render_heatmap(self.AptGan, n)
+            n, start = trace_query(query)
+            result = render_heatmap(self.AptGan, n, trim=want_trim(query), start=start)
         except ValueError as e:
             self.send_json(400, {"error": str(e)})
             return
-        print(f"rendered heatmap from {result['n']} traces -> heatmaps/{result['png']}")
+        print(f"rendered heatmap from traces {result['start']}-{result['n'] - 1} -> heatmaps/{result['png']}")
         self.send_json(200, result)
 
     def write_trace(self):
@@ -113,14 +130,21 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         pos_10hz = pos[::2]
         t_10hz = t_pos[::2]
 
+        # compass north in RoNIN's frame (after RoNIN: its input is untouched); None if no usable magnetometer
+        compass = compass_north(s.device_motion, t_pos)
+
         # stand still for 1-10 min at each "Mark rest" press
         t_10hz, pos_10hz, pauses = insert_pauses(t_10hz, pos_10hz, s.rest_t, hz=10)
 
-        idx = append_trace(t_10hz, pos_10hz)
-        print(f"saved trace {idx} ({s.name}): {len(pos_10hz)} points, {len(pauses)} pauses -> {TRACES_PATH.name}")
+        idx = append_trace(t_10hz, pos_10hz, north=compass["north"] if compass else None)
+        raw = save_raw(body, idx, s.name)
+        print(f"saved trace {idx} ({s.name}): {len(pos_10hz)} points, {len(pauses)} pauses, "
+              f"compass {'%.0f%% clean' % (100 * compass['used_frac']) if compass else 'none'} "
+              f"-> {TRACES_PATH.name}, raw -> {raw.parent.name}/{raw.name}")
 
         self.send_json(200, {"trace_index": idx, "name": s.name, "points": len(pos_10hz),
-                             "duration_s": float(t_10hz[-1] - t_10hz[0]), "pauses": pauses})
+                             "duration_s": float(t_10hz[-1] - t_10hz[0]), "pauses": pauses,
+                             "compass": compass})
 
     def send_json(self, status: int, obj: dict):
         out = json.dumps(obj).encode()
@@ -143,4 +167,4 @@ def run(server_class=HTTPServer, handler_class=SimpleHTTPRequestHandler, port=80
 
 
 if __name__ == '__main__':
-    run()
+    run(port=int(sys.argv[1]) if len(sys.argv) > 1 else 8080)   # python3 server.py [port]

@@ -139,29 +139,33 @@ def render_guy(pos, walk_img, origin, res, path, thresh=drawmap_supp.WALK_THRESH
     return grid, cell_walk, stats
 
 
-def render_heatmap(model, n: int | None = None) -> dict:
-    """Heatmap of where the first n traced people are now (all traces when n is None),
-    over the aptgan map for those same traces.
+def render_heatmap(model, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+    """Heatmap of where the people in traces[start:n] are now (all traces by default),
+    over the aptgan map for those same traces. start > 0 -> heatmap_<start>-<n>.*
 
     Each trace's last position counts as where that person is. Runs draw_map first (one aptgan
     pass, so it's cheap) so the walkable map always matches the traces in traces.npz.
     Writes heatmaps/heatmap_<n>.png and heatmaps/heatmap_<n>.npz (grid, walkable, origin, step).
     """
-    traces = drawmap_supp.load_traces(n)
-    n = len(traces)
+    start, n = drawmap_supp.trace_range(n, start)
+    # trim=True: same consensus trimming as the map; a trimmed trace's "latest position" is its cut point
+    traces, trim_info = drawmap_supp.map_traces(n, trim, start)
 
-    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n)["npz"]
+    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n, trim, start)["npz"]
     with np.load(apt_path) as a:
         prob, origin, res = a["prob"], a["origin"], float(a["res"])
 
     pos = np.array([tr[-1] for tr in traces])
 
     OUT_DIR.mkdir(exist_ok=True)
-    png_path = OUT_DIR / f"heatmap_{n}.png"
+    png_path = OUT_DIR / f"heatmap_{drawmap_supp.range_tag(start, n)}{'_trim' if trim else ''}.png"
     npz_path = png_path.with_suffix(".npz")
     step = 0.1
     grid, cell_walk, stats = render_guy(pos, prob, origin, res, png_path, step=step,
-                                        title=f"{n} traces, latest positions")
+                                        title=f"{n - start} traces{f' ({start}-{n - 1})' if start else ''}{', trimmed' if trim else ''}, latest positions")
     np.savez_compressed(npz_path, grid=grid, walkable=cell_walk, origin=origin, step=step, pos=pos)
 
-    return {"n": n, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
+    out = {"n": n, "start": start, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
+    if trim_info is not None:
+        out["trim"] = trim_info
+    return out

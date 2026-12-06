@@ -1,0 +1,153 @@
+import sys
+from pathlib import Path
+
+import json
+
+import torch
+import numpy as np
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from hushview_data import to_ronin_features, make_windows
+from writetrace_supp import TRACES_PATH, BadRequest, session_from_payload, append_trace, insert_pauses
+from drawmap_supp import draw_map
+from heatmap_supp import render_heatmap
+from urllib.parse import urlsplit, parse_qs
+
+#models and stuff
+from model_resnet1d import ResNet1D, BasicBlock1D, FCOutputModule  # noqa: E402
+from models import Generator
+
+def want_trim(query: dict) -> bool:
+    """?trim=1: cut freak-drift traces against the consensus before mapping (trim_drift.py)"""
+    return query.get('trim', ['0'])[0].lower() in ('1', 'true', 'yes')
+
+
+class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
+
+    #models
+    RoNIN = ResNet1D(
+        6,
+        2,
+        BasicBlock1D,
+        [2, 2, 2, 2],
+        base_plane=64,
+        output_block=FCOutputModule,
+        kernel_size=3,
+        fc_dim=512,
+        in_dim=200 // 32 + 1,
+        dropout=0.5,
+        trans_planes=128
+    )
+    ckpt = torch.load(Path(__file__).parent / "checkpoint_gsn_latest.pt", map_location="cpu", weights_only=False)
+    RoNIN.load_state_dict(ckpt["model_state_dict"])
+    RoNIN.eval()
+
+    AptGan = Generator(
+        in_ch=5,
+        out_ch=1,
+        ch=64,
+        n_blocks=6
+    )
+    apt_ckpt = torch.load(Path(__file__).parent / "aptgan_best.pt", map_location="cpu", weights_only=False)
+    AptGan.load_state_dict(apt_ckpt["G"])
+    AptGan.eval()
+
+
+    def do_GET(self):
+        body = b'hello world'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        if url.path == '/write_trace':
+            self.write_trace()
+        elif url.path == '/draw_map':
+            self.draw_map(parse_qs(url.query))
+        elif url.path == '/render_heatmap':
+            self.render_heatmap(parse_qs(url.query))
+        else:
+            self.send_error(404)
+
+    def draw_map(self, query: dict):
+        # Optional ?n=<int>: use only the first n saved traces; no n means all of them.
+        # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
+        try:
+            n = int(query['n'][0]) if 'n' in query else None
+            result = draw_map(self.AptGan, n, trim=want_trim(query))
+        except ValueError as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        print(f"drew map from {result['n']} traces -> aptgans/{result['npz']}")
+        self.send_json(200, result)
+
+    def render_heatmap(self, query: dict):
+        # Optional ?n=<int>: use only the first n saved traces; no n means all of them.
+        # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
+        try:
+            n = int(query['n'][0]) if 'n' in query else None
+            result = render_heatmap(self.AptGan, n, trim=want_trim(query))
+        except ValueError as e:
+            self.send_json(400, {"error": str(e)})
+            return
+        print(f"rendered heatmap from {result['n']} traces -> heatmaps/{result['png']}")
+        self.send_json(200, result)
+
+    def write_trace(self):
+        length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(length)
+
+        try:
+            s = session_from_payload(body)
+            t, feat = to_ronin_features(s)  # upscale features to 200hz
+            windows, starts = make_windows(feat)  # create windows to feed to resnet
+        except (BadRequest, ValueError) as e:
+            # ValueError also covers make_windows rejecting a recording shorter than one window
+            self.send_json(400, {"error": str(e)})
+            return
+
+        with torch.no_grad():
+            vel = self.RoNIN(torch.from_numpy(windows)).numpy()
+
+        pos = np.cumsum(vel * (10 / 200), axis=0)  # one position per window = 20 Hz
+
+        # Timestamp each window by its last sample (RoNIN-style labelling).
+        t_pos = t[starts + windows.shape[-1] - 1]
+
+        # 20 Hz -> 10 Hz
+        pos_10hz = pos[::2]
+        t_10hz = t_pos[::2]
+
+        # stand still for 1-10 min at each "Mark rest" press
+        t_10hz, pos_10hz, pauses = insert_pauses(t_10hz, pos_10hz, s.rest_t, hz=10)
+
+        idx = append_trace(t_10hz, pos_10hz)
+        print(f"saved trace {idx} ({s.name}): {len(pos_10hz)} points, {len(pauses)} pauses -> {TRACES_PATH.name}")
+
+        self.send_json(200, {"trace_index": idx, "name": s.name, "points": len(pos_10hz),
+                             "duration_s": float(t_10hz[-1] - t_10hz[0]), "pauses": pauses})
+
+    def send_json(self, status: int, obj: dict):
+        out = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def run(server_class=HTTPServer, handler_class=SimpleHTTPRequestHandler, port=8080):
+    server_address = ('', port)
+    httpd = server_class(server_address, handler_class)
+    print(f'starting server on port {port}')
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print('stopping server')
+        httpd.server_close()
+
+
+if __name__ == '__main__':
+    run()
