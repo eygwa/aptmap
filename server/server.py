@@ -7,7 +7,7 @@ import torch
 import numpy as np
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from hushview_data import to_ronin_features, make_windows
-from writetrace_supp import TRACES_PATH, BadRequest, session_from_payload, append_trace
+from writetrace_supp import TRACES_PATH, BadRequest, session_from_payload, append_trace, insert_pauses
 from drawmap_supp import draw_map
 from heatmap_supp import render_heatmap
 from urllib.parse import urlsplit, parse_qs
@@ -113,11 +113,14 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         pos_10hz = pos[::2]
         t_10hz = t_pos[::2]
 
+        # stand still for 1-10 min at each "Mark rest" press
+        t_10hz, pos_10hz, pauses = insert_pauses(t_10hz, pos_10hz, s.rest_t, hz=10)
+
         idx = append_trace(t_10hz, pos_10hz)
-        print(f"saved trace {idx} ({s.name}): {len(pos_10hz)} points -> {TRACES_PATH.name}")
+        print(f"saved trace {idx} ({s.name}): {len(pos_10hz)} points, {len(pauses)} pauses -> {TRACES_PATH.name}")
 
         self.send_json(200, {"trace_index": idx, "name": s.name, "points": len(pos_10hz),
-                             "duration_s": float(t_10hz[-1] - t_10hz[0])})
+                             "duration_s": float(t_10hz[-1] - t_10hz[0]), "pauses": pauses})
 
     def send_json(self, status: int, obj: dict):
         out = json.dumps(obj).encode()

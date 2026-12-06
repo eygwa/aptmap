@@ -5,7 +5,7 @@ Usage:
     python3 send_session.py <session_dir> --url http://localhost:8080/write_trace
 
 Builds the JSON body described in server.session_from_payload:
-    {"name", "meta", "device_motion": <csv text>, "barometer": <csv text or null>}
+    {"name", "meta", "device_motion": <csv text>, "barometer": <csv text or null>, "rest_ticks": [int]}
 """
 import argparse
 import json
@@ -30,6 +30,7 @@ def build_payload(session_dir: Path) -> dict:
         "meta": json.loads(meta) if meta else {},
         "device_motion": device_motion,
         "barometer": text("barometer.csv"),
+        "rest_ticks": json.loads(text("rest_ticks.json") or "[]"),
     }
 
 

@@ -40,7 +40,9 @@ final class SensorRecorder {
     private(set) var sampleCounts: [String: Int] = [:]
     /// 0-based row indices into device_motion.csv (excluding header) where "mark rest" was pressed.
     private(set) var restTicks: [Int] = []
-    var sampleRateHz: Double = 100
+    /// Fixed at 200 Hz (RoNIN's rate). Note: Core Motion on iPhone delivers at most ~100 Hz,
+    /// so the CSVs come out at 100 Hz; the server upsamples to 200 Hz.
+    let sampleRateHz: Double = 200
     var errorMessage: String?
 
     private let motion = CMMotionManager()

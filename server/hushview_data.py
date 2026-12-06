@@ -34,6 +34,7 @@ class Session:
     meta: dict
     device_motion: pd.DataFrame
     barometer: pd.DataFrame | None = None
+    rest_t: np.ndarray | None = None   # boot-clock times (s) where "Mark rest" was pressed
 
     @property
     def duration(self) -> float:

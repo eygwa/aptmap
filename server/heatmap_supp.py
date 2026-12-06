@@ -81,7 +81,7 @@ def relative(grid):
 #          row 0 is the BOTTOM of the space (same convention as rasterize.to_cells)
 #origin:   door-frame metres of the bottom-left corner of pixel (0,0)
 #res:      metres per pixel of walk_img (aptgan / rasterize.RES = 0.2)
-def render_guy(pos, walk_img, origin, res, path, thresh=0.5, step=0.1, radius_m=RADIUS_M, kernel=KERNEL,
+def render_guy(pos, walk_img, origin, res, path, thresh=drawmap_supp.WALK_THRESH, step=0.1, radius_m=RADIUS_M, kernel=KERNEL,
                alpha=0.85, title=None):
     """Same as the notebook's render_guy, but saves the figure to `path` instead of showing it,
     and returns its diagnostics instead of printing them -> (grid, cell_walk, stats)."""

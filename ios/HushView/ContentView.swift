@@ -15,16 +15,10 @@ struct RecordView: View {
     @Environment(SensorRecorder.self) private var recorder
 
     var body: some View {
-        @Bindable var recorder = recorder
         NavigationStack {
             List {
                 Section("Logging") {
-                    Picker("Sample rate", selection: $recorder.sampleRateHz) {
-                        Text("50 Hz").tag(50.0)
-                        Text("100 Hz").tag(100.0)
-                        Text("200 Hz").tag(200.0)
-                    }
-                    .disabled(recorder.isRecording)
+                    LabeledContent("Sample rate", value: "\(Int(recorder.sampleRateHz)) Hz")
                     LabeledContent("Elapsed") {
                         if recorder.isRecording, let start = recorder.startDate {
                             Text(start, style: .timer).monospacedDigit()
@@ -257,7 +251,8 @@ private struct UploadResult: Identifiable {
 
 /// Sends a session folder to the server's /write_trace route, in the JSON shape
 /// server/writetrace_supp.session_from_payload expects (same as server/send_session.py):
-///   {"name": str, "meta": object, "device_motion": <csv text>, "barometer": <csv text> | null}
+///   {"name": str, "meta": object, "device_motion": <csv text>, "barometer": <csv text> | null,
+///    "rest_ticks": [int]}
 enum SessionUploader {
     struct ServerError: LocalizedError {
         let status: Int
@@ -294,15 +289,21 @@ enum SessionUploader {
            let m = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
             meta = m
         }
-        // Rest marks aren't part of the server protocol yet.
+        // Rest marks go top-level (see below), not inside meta.
         meta["rest_ticks"] = nil
         meta["rest_ticks_note"] = nil
+        var restTicks: [Int] = []
+        if let d = try? Data(contentsOf: dir.appending(path: "rest_ticks.json")),
+           let r = try? JSONSerialization.jsonObject(with: d) as? [Int] {
+            restTicks = r
+        }
 
         let obj: [String: Any] = [
             "name": dir.lastPathComponent,
             "meta": meta,
             "device_motion": dm,
             "barometer": baro ?? NSNull(),
+            "rest_ticks": restTicks,
         ]
         return try JSONSerialization.data(withJSONObject: obj)
     }
