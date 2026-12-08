@@ -9,8 +9,15 @@ import pandas as pd
 
 from hushview_data import Session
 
-# HUSHVIEW_TRACES / HUSHVIEW_RAW override these (used for smoke tests against a scratch copy)
-TRACES_PATH = Path(os.environ.get("HUSHVIEW_TRACES", Path(__file__).parent / "traces.npz"))
+# Every upload is written to BOTH trace files, at the same index:
+#   fixed   - with the compass north angle (trace_<i>_north), so draw_map aligns it with the compass
+#   unfixed - positions only, so draw_map aligns it with the door line fit alone (the old method)
+# Positions, timestamps and rest pauses are identical in the two; only the alignment input differs.
+# traces.npz (the 26 traces from before the split) is kept as an archive and no longer written.
+# HUSHVIEW_TRACES_DIR / HUSHVIEW_RAW override the locations (used for smoke tests against scratch copies).
+TRACES_DIR = Path(os.environ.get("HUSHVIEW_TRACES_DIR", Path(__file__).parent))
+TRACE_FILES = {"fixed": TRACES_DIR / "traces_fixed.npz", "unfixed": TRACES_DIR / "traces_unfixed.npz"}
+VARIANTS = tuple(TRACE_FILES)
 RAW_DIR = Path(os.environ.get("HUSHVIEW_RAW", Path(__file__).parent / "raw_uploads"))  # accepted bodies, gzipped
 
 
@@ -82,12 +89,12 @@ def session_from_payload(body: bytes) -> Session:
                    device_motion=dm, barometer=baro, rest_t=rest_t)
 
 
-PAUSE_MIN_S, PAUSE_MAX_S = 60.0, 600.0   # each rest lasts 1-10 minutes
+PAUSE_MIN_S, PAUSE_MAX_S = 60.0, 180.0   # each rest lasts 1-3 minutes
 
 
 def insert_pauses(t: np.ndarray, pos: np.ndarray, rest_t: np.ndarray | None, hz: float,
                   rng: np.random.Generator | None = None) -> tuple[np.ndarray, np.ndarray, list[dict]]:
-    """Make the person stand still at each rest mark for a random 1-10 minutes.
+    """Make the person stand still at each rest mark for a random 1-3 minutes.
 
     Each rest time is matched to the nearest output sample; that position is repeated for the
     pause's worth of samples at `hz`, and everything after it is pushed later by the pause length
@@ -120,18 +127,17 @@ def insert_pauses(t: np.ndarray, pos: np.ndarray, rest_t: np.ndarray | None, hz:
     return np.concatenate(t_parts), np.concatenate(p_parts), pauses
 
 
-def append_trace(t: np.ndarray, pos: np.ndarray, north: float | None = None) -> int:
-    """Add one trace to traces.npz as trace_<i>_t / trace_<i>_pos and return its index i.
+def append_trace(path: Path, t: np.ndarray, pos: np.ndarray, north: float | None = None) -> int:
+    """Add one trace to an npz as trace_<i>_t / trace_<i>_pos and return its index i.
 
     north: compass north angle in the trace's RoNIN frame (heading_supp.compass_north), saved as
-    trace_<i>_north. Traces without one (older uploads, no magnetometer) have no _north key and are
-    aligned by the door line fit alone.
+    trace_<i>_north. Traces without one have no _north key and are aligned by the door line fit alone.
 
     npz files can't be appended in place, so this loads what's there and rewrites the file.
     """
     existing = {}
-    if TRACES_PATH.exists():
-        with np.load(TRACES_PATH) as f:
+    if path.exists():
+        with np.load(path) as f:
             existing = {k: f[k] for k in f.files}
 
     i = sum(k.endswith("_pos") for k in existing)
@@ -141,7 +147,28 @@ def append_trace(t: np.ndarray, pos: np.ndarray, north: float | None = None) -> 
         existing[f"trace_{i}_north"] = np.float64(north)
 
     # Write to a temp file and swap it in, so a crash mid-write can't corrupt the saved traces.
-    tmp = TRACES_PATH.with_suffix(".tmp.npz")
+    tmp = path.with_suffix(".tmp.npz")
     np.savez(tmp, **existing)
-    tmp.replace(TRACES_PATH)
+    tmp.replace(path)
     return i
+
+
+def trace_count(path: Path) -> int:
+    if not path.exists():
+        return 0
+    with np.load(path) as f:
+        return sum(k.endswith("_pos") for k in f.files)
+
+
+def append_both(t: np.ndarray, pos: np.ndarray, north: float | None) -> int:
+    """Write one upload to traces_fixed.npz (with north) and traces_unfixed.npz (without), same index.
+
+    Refuses to write if the two files are out of step, so index i always means the same walk in both.
+    """
+    counts = {v: trace_count(p) for v, p in TRACE_FILES.items()}
+    if len(set(counts.values())) != 1:
+        raise RuntimeError(f"trace files out of step {counts}; fix before uploading more")
+    i_fixed = append_trace(TRACE_FILES["fixed"], t, pos, north=north)
+    i_unfixed = append_trace(TRACE_FILES["unfixed"], t, pos)
+    assert i_fixed == i_unfixed
+    return i_fixed

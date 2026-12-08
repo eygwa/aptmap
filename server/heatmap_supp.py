@@ -2,10 +2,11 @@
 
 Ported from heatmap/heatmap_playground.ipynb (heat_kernel, heat_grid, relative, render_guy).
 
-render_heatmap(model, n=None)
-    first n traces (door frame) -> each person's latest position -> heat_grid,
-    masked to aptgan's walkable cells -> heatmaps/heatmap_<n>.png + .npz
+render_heatmaps(model, n=None) -> render_heatmap once per trace file (fixed / unfixed)
+    traces (door frame) -> each person's latest position -> heat_grid,
+    masked to aptgan's walkable cells -> heatmaps/heatmap_<n>_<variant>.png + .npz
 """
+import os
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,7 @@ from scipy.signal import fftconvolve
 
 import drawmap_supp
 
-OUT_DIR = Path(__file__).parent / "heatmaps"
+OUT_DIR = Path(os.environ.get("HUSHVIEW_OUT", Path(__file__).parent)) / "heatmaps"   # HUSHVIEW_OUT: smoke tests
 
 # white (nobody) -> red (busiest). stops at a bright red so the top end never reads as black wall
 HEAT_CMAP = LinearSegmentedColormap.from_list("heat", ["#ffffff", "#ffb3a7", "#ff4d3a", "#d10000"])
@@ -139,33 +140,38 @@ def render_guy(pos, walk_img, origin, res, path, thresh=drawmap_supp.WALK_THRESH
     return grid, cell_walk, stats
 
 
-def render_heatmap(model, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+def render_heatmaps(model, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+    """render_heatmap for every trace file (fixed and unfixed) -> {variant: result}."""
+    return {v: render_heatmap(model, n, trim, start, variant=v) for v in drawmap_supp.writetrace_supp.VARIANTS}
+
+
+def render_heatmap(model, n: int | None = None, trim: bool = False, start: int = 0, variant: str = "fixed") -> dict:
     """Heatmap of where the people in traces[start:n] are now (all traces by default),
     over the aptgan map for those same traces. start > 0 -> heatmap_<start>-<n>.*
 
     Each trace's last position counts as where that person is. Runs draw_map first (one aptgan
-    pass, so it's cheap) so the walkable map always matches the traces in traces.npz.
-    Writes heatmaps/heatmap_<n>.png and heatmaps/heatmap_<n>.npz (grid, walkable, origin, step).
+    pass, so it's cheap) so the walkable map always matches the traces in traces_<variant>.npz.
+    Writes heatmaps/heatmap_<n>_<variant>.png and .npz (grid, walkable, origin, step).
     """
-    start, n = drawmap_supp.trace_range(n, start)
+    start, n = drawmap_supp.trace_range(n, start, variant)
     # trim=True: same consensus trimming as the map; a trimmed trace's "latest position" is its cut point
-    traces, trim_info = drawmap_supp.map_traces(n, trim, start)
+    traces, trim_info = drawmap_supp.map_traces(n, trim, start, variant)
 
-    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n, trim, start)["npz"]
+    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n, trim, start, variant)["npz"]
     with np.load(apt_path) as a:
         prob, origin, res = a["prob"], a["origin"], float(a["res"])
 
     pos = np.array([tr[-1] for tr in traces])
 
     OUT_DIR.mkdir(exist_ok=True)
-    png_path = OUT_DIR / f"heatmap_{drawmap_supp.range_tag(start, n)}{'_trim' if trim else ''}.png"
+    png_path = OUT_DIR / f"heatmap_{drawmap_supp.range_tag(start, n)}{'_trim' if trim else ''}_{variant}.png"
     npz_path = png_path.with_suffix(".npz")
     step = 0.1
     grid, cell_walk, stats = render_guy(pos, prob, origin, res, png_path, step=step,
-                                        title=f"{n - start} traces{f' ({start}-{n - 1})' if start else ''}{', trimmed' if trim else ''}, latest positions")
+                                        title=f"{variant}: {n - start} traces{f' ({start}-{n - 1})' if start else ''}{', trimmed' if trim else ''}, latest positions")
     np.savez_compressed(npz_path, grid=grid, walkable=cell_walk, origin=origin, step=step, pos=pos)
 
-    out = {"n": n, "start": start, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
+    out = {"variant": variant, "n": n, "start": start, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
     if trim_info is not None:
         out["trim"] = trim_info
     return out

@@ -1,9 +1,12 @@
 """Helpers for the /draw_map route: run aptgan over the traces saved by /write_trace.
 
-draw_map(model, n=None, trim=False, start=0)
-    traces.npz (traces start..n-1, like python's [start:n]; all of them by default)
-    -> rasterize_x -> aptgan -> aptgans/aptgan_<n>.npz + .png   (aptgan_<start>-<n>.* when start > 0)
+draw_maps(model, n=None, trim=False, start=0)
+    runs draw_map once per trace file, same render pipeline for both:
+      traces_fixed.npz   (compass alignment)  -> aptgans/aptgan_<n>_fixed.npz + .png
+      traces_unfixed.npz (line fit only)      -> aptgans/aptgan_<n>_unfixed.npz + .png
+    traces start..n-1, like python's [start:n]; all of them by default (aptgan_<start>-<n>_* when start > 0)
 """
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,9 +16,9 @@ import writetrace_supp
 from trim_drift import trim_traces
 from rasterize import RES, rasterize_x
 
-OUT_DIR = Path(__file__).parent / "aptgans"
+OUT_DIR = Path(os.environ.get("HUSHVIEW_OUT", Path(__file__).parent)) / "aptgans"   # HUSHVIEW_OUT: smoke tests
 MARGIN = 2.5   # meters of empty canvas around the traces (same as the training loss-mask radius)
-HZ = 10        # traces.npz positions are 10 Hz
+HZ = 10        # saved trace positions are 10 Hz
 ALIGN_START = 1.0  # m of path: skip the first step or so, where RoNIN's heading is still swinging
 ALIGN_END = 5.5    # m of path: end of the straight walk-in (one parking-spot length on the yellow line)
 CONTEXT_PAD = 48   # px (9.6 m) of empty canvas added on every side before aptgan
@@ -103,10 +106,16 @@ def walkin_headings(pos_list: list[np.ndarray], norths: list[float | None],
     return out, info
 
 
-def trace_range(n: int | None = None, start: int = 0) -> tuple[int, int]:
+def trace_path(variant: str) -> Path:
+    if variant not in writetrace_supp.TRACE_FILES:
+        raise ValueError(f"variant must be one of {writetrace_supp.VARIANTS}, got {variant!r}")
+    return writetrace_supp.TRACE_FILES[variant]
+
+
+def trace_range(n: int | None = None, start: int = 0, variant: str = "fixed") -> tuple[int, int]:
     """Resolve the trace indices [start, n) to use, like python's traces[start:n].
     n=None means up to the last saved trace. Raises ValueError for an empty/out-of-range selection."""
-    path = writetrace_supp.TRACES_PATH
+    path = trace_path(variant)
     if not path.exists():
         raise ValueError(f"no traces saved yet ({path.name} does not exist)")
     with np.load(path) as f:
@@ -125,14 +134,14 @@ def range_tag(start: int, n: int) -> str:
     return f"{n}" if start == 0 else f"{start}-{n}"
 
 
-def load_traces(n: int | None = None, with_info: bool = False, start: int = 0):
-    """(T, 2) position arrays from traces.npz in the order they were written, in the door frame;
+def load_traces(n: int | None = None, with_info: bool = False, start: int = 0, variant: str = "fixed"):
+    """(T, 2) position arrays from traces_<variant>.npz in the order they were written, in the door frame;
     traces[start:n] (all of them by default). Traces saved with a compass angle (trace_<i>_north)
     are aligned with the line fit + compass blend (walkin_headings); older ones with the line fit
     alone. The compass calibration only sees the selected traces.
     with_info=True also returns the alignment summary."""
-    start, n = trace_range(n, start)
-    with np.load(writetrace_supp.TRACES_PATH) as f:
+    start, n = trace_range(n, start, variant)
+    with np.load(trace_path(variant)) as f:
         idx = range(start, n)
         pos = [f[f"trace_{i}_pos"].astype(np.float64) for i in idx]
         norths = [float(f[f"trace_{i}_north"]) if f"trace_{i}_north" in f.files else None for i in idx]
@@ -182,11 +191,12 @@ def pad_canvas(X: np.ndarray, pad: int = CONTEXT_PAD, keep: int = KEEP_PAD, min_
     return Xp, (slice(top - keep, top + H + keep), slice(left - keep, left + W + keep))
 
 
-def map_traces(n: int | None = None, trim: bool = False, start: int = 0) -> tuple[list[np.ndarray], dict | None]:
+def map_traces(n: int | None = None, trim: bool = False, start: int = 0,
+               variant: str = "fixed") -> tuple[list[np.ndarray], dict | None]:
     """The door-frame traces[start:n] that go into the map, plus a trim summary when trim=True
     (freak-drift tails cut / traces dropped against the consensus, see trim_drift.py).
-    Trim indices are positions within the selection (add start for the traces.npz index)."""
-    traces = load_traces(n, start=start)
+    Trim indices are positions within the selection (add start for the trace-file index)."""
+    traces = load_traces(n, start=start, variant=variant)
     if not trim:
         return traces, None
     kept, report = trim_traces(traces)
@@ -202,21 +212,28 @@ def map_traces(n: int | None = None, trim: bool = False, start: int = 0) -> tupl
 
 
 @torch.no_grad()
-def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
-    """Run aptgan over saved traces[start:n] (all of them by default).
-    With start > 0 the files are aptgan_<start>-<n>.* instead of aptgan_<n>.*
+def draw_maps(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+    """draw_map for every trace file (fixed and unfixed) over the same selection -> {variant: result}."""
+    return {v: draw_map(model, n, trim, start, variant=v) for v in writetrace_supp.VARIANTS}
 
-    Writes aptgans/aptgan_<n>.npz with
+
+@torch.no_grad()
+def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0,
+             variant: str = "fixed") -> dict:
+    """Run aptgan over traces[start:n] of traces_<variant>.npz (all of them by default).
+    With start > 0 the files are aptgan_<start>-<n>_<variant>.* instead of aptgan_<n>_<variant>.*
+
+    Writes aptgans/aptgan_<n>_<variant>.npz with
         prob    (H, W) walkable probability, row 0 = lowest y
         X       (5, H, W) the rasterized model input
         origin  (2,) world (x, y) in meters of pixel (0, 0)'s corner
         res     meters per pixel
-    and aptgans/aptgan_<n>.png (traffic | walkable probability | walkable >= WALK_THRESH) for a quick look.
-    With trim=True, freak drift is trimmed first and the files are aptgan_<n>_trim.*
+    and aptgans/aptgan_<n>_<variant>.png (traffic | walkable probability | walkable >= WALK_THRESH).
+    With trim=True, freak drift is trimmed first and the files are aptgan_<n>_trim_<variant>.*
     (n still counts the traces before trimming).
     """
-    start, n = trace_range(n, start)
-    traces, trim_info = map_traces(n, trim, start)
+    start, n = trace_range(n, start, variant)
+    traces, trim_info = map_traces(n, trim, start, variant)
     origin, shape = canvas_for(traces)
 
     X = rasterize_x(traces, origin, shape, hz=HZ)
@@ -228,12 +245,12 @@ def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, s
     shape = prob.shape
 
     OUT_DIR.mkdir(exist_ok=True)
-    npz_path = OUT_DIR / f"aptgan_{range_tag(start, n)}{'_trim' if trim else ''}.npz"
+    npz_path = OUT_DIR / f"aptgan_{range_tag(start, n)}{'_trim' if trim else ''}_{variant}.npz"
     png_path = npz_path.with_suffix(".png")
     np.savez_compressed(npz_path, prob=prob, X=X, origin=origin, res=RES)
-    _render(X, prob, traces, origin, png_path, trimmed=trim, first=start)
+    _render(X, prob, traces, origin, png_path, trimmed=trim, first=start, variant=variant)
 
-    out = {"n": n, "start": start, "shape": list(shape), "origin": origin.tolist(), "res": RES,
+    out = {"variant": variant, "n": n, "start": start, "shape": list(shape), "origin": origin.tolist(), "res": RES,
            "npz": npz_path.name, "png": png_path.name}
     if trim_info is not None:
         out["trim"] = trim_info
@@ -241,7 +258,7 @@ def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, s
 
 
 def _render(X: np.ndarray, prob: np.ndarray, traces: list[np.ndarray], origin: np.ndarray, path: Path,
-            trimmed: bool = False, first: int = 0):
+            trimmed: bool = False, first: int = 0, variant: str = ""):
     import matplotlib
     matplotlib.use("Agg")   # no window: this runs inside the server
     import matplotlib.pyplot as plt
@@ -261,6 +278,9 @@ def _render(X: np.ndarray, prob: np.ndarray, traces: list[np.ndarray], origin: n
     axs[0].scatter([0], [0], marker="s", s=50, c="cyan", edgecolors="k", zorder=4, label="door")
     which = f"traces {first}-{first + n - 1}" if first else f"{n} traces"
     axs[0].set_title(f"traffic ({which}{', trimmed' if trimmed else ''})")
+    if variant:
+        label = {"fixed": "fixed: compass heading alignment", "unfixed": "unfixed: door line fit only"}
+        fig.suptitle(label.get(variant, variant), y=1.04, fontsize=14, fontweight="bold")
 
     axs[1].imshow(prob, origin="lower", extent=ext, interpolation="nearest", cmap="gray", vmin=0, vmax=1)
     axs[1].set_title("aptgan walkable prob")

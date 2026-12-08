@@ -154,7 +154,7 @@ The original plan was to show each part separately. Instead it got wired up end 
 
 **Server** (`server/server.py`, plain Python HTTP server, models loaded once at startup)
 - **`POST /write_trace`:** CSV → RoNIN input → windows → RoNIN → positions at 10 Hz → stored in `traces.npz`.
-  - For each "Mark rest" tap, the person is made to stand still at that point for a random 1–10 min (simulated dwell for the heatmap).
+  - For each "Mark rest" tap, the person is made to stand still at that point for a random 1–3 min (simulated dwell for the heatmap; was 1–10 min until Dec 6).
   - Rejects malformed or out-of-range rest marks.
 - **`POST /draw_map?n=&start=`:**
   - Uses traces `[start:n]` (default: all). `?start=` was added Dec 6 so the compass-aligned walks can be mapped on their own.
@@ -162,6 +162,10 @@ The original plan was to show each part separately. Instead it got wired up end 
   - Runs aptgan and saves the map and a render with three panels: traffic, walkable probability, and the map cut at 0.6.
 - **`POST /render_heatmap?n=&start=`:** density of each person's latest position, drawn over the walkable map.
 - **Since Dec 6:** each upload also gets a compass heading (after RoNIN, so RoNIN's input is unchanged), and the raw upload is saved to `server/raw_uploads/` so traces can be rebuilt without re-recording. See section 9, item 10.
+- **Fixed vs unfixed split (Dec 6, final setup for the talk):**
+  - Every upload is written to two files at the same index: `traces_fixed.npz` (with the compass angle) and `traces_unfixed.npz` (without it). Positions, timestamps and rest pauses are identical; the only difference is how the walk is turned into the door frame.
+  - `/draw_map` and `/render_heatmap` always produce both, through the same pipeline: `aptgan_<n>_fixed.png` (compass alignment) and `aptgan_<n>_unfixed.png` (door line fit only). Same aptgan model (`aptgan_best.pt`) for both; only the input alignment differs.
+  - Both files started empty. The old 26-trace `traces.npz`, the previous aptgan outputs and the 9 raw uploads were moved to `server/backups/before_fixed_unfixed_split_2026-12-06/`.
 - **Command-line sender:** `send_session.py` posts a saved session folder the same way the app does.
 
 ## 9. What we found once real recordings went through it
@@ -220,6 +224,15 @@ In the order we hit them:
       - Maps of only the 9 compass walks (`?start=17`) show building-shaped holes for the first time, and the paths look much closer to the real routes. Paths still cut through walls, and the pool is still not separated.
     - **Measurement trap caught along the way:** the inserted rest pauses add thousands of identical points, which swamped a point-count agreement metric and flipped the result. Metrics have to use moving points only.
     - **Ruled out:** switching the app to iOS's `xMagneticNorthZVertical` frame. iOS would correct yaw inside the attitude itself, and near cars that can make RoNIN's input jump. Doing it after RoNIN keeps RoNIN's input clean.
+11. **Fixed vs unfixed on the first 20 walks (Dec 6).** 21 walks uploaded (a duplicate upload of one walk was removed); `/draw_map?n=20` makes both maps.
+    - **Fixed (compass):** loops come out rectangular. The map has a clear outer boundary and two holes, top right and near the door. 86.4% of walked metres are within 2 m of another walk.
+    - **Unfixed (line fit):** walks fan out around the door, and the map is a round blob with one hole near the door. 82.9% within 2 m.
+    - **Duplicate check mattered:** with the duplicate walk in, the fixed map had a third hole (lower right). It disappeared once the duplicate was removed, so that hole was coverage counted twice, not evidence.
+    - **Manual observation: diagonal legs end up in the pool.**
+      - Many walks go straight in, turn ~10°, and follow a diagonal path. On the map those legs look straightened and run through the pool.
+      - Alignment can't straighten a bend: it rotates each walk as one rigid piece. The problem is that the whole walk is rotated wrong.
+      - Measured on the 20 compass-aligned walks: the yellow-line walk-in (first 1–5.5 m) should point the same way every time. It came out anywhere from −31° to +49°, mostly within ±20° (compass vs line fit: ~20° RMS per walk).
+      - A 10° turn is smaller than that per-walk error, so it gets lost. A diagonal leg from a walk that starts 15° off lands tens of metres along in the wrong place (here, the pool).
 
 ## 10. Where this lands (main message)
 
@@ -230,7 +243,10 @@ In the order we hit them:
 
 What would close the gap:
 - Occasional absolute position fixes (landmarks, Wi-Fi, a known checkpoint).
-- Better heading: **partly done.** The compass now aligns walks against each other (section 9, item 10), but the remaining error is RoNIN's own distance/direction error, which the compass can't see.
+- Better heading: **partly done.** The compass now aligns walks against each other (section 9, item 10), but the remaining error is RoNIN's own distance/direction error, which the compass can't see. Concrete next steps, from the diagonal-leg observation (section 9, item 11):
+  - **Anchor to more than the door.** Both alignments use only the first few metres. Snapping walks to a few known landmarks passed on every walk (corners, gates) would fix rotation along the whole path, not just at the start.
+  - **Correct heading during the walk, not once per walk.** The server stores one compass angle per walk. The Kalman filter already tracks the angle over time; applying it along the walk would catch RoNIN's own heading drift.
+  - **Use the site's straight paths.** Paths here mostly run in a couple of directions. Snapping long straight legs to the nearest one (the building grid) would remove most of the 10–20° error. Strong assumption, so a next step, not a pre-talk fix.
 - Training aptgan on heading-style drift (paths that slowly rotate and bend) instead of random-walk noise. Real error looks like the former.
 - Fine-tuning RoNIN on this phone using ARKit poses as ground truth.
 - Only then: multi-floor using the barometer, and the study-spot finder itself.
@@ -245,8 +261,10 @@ What would close the gap:
   - the locked-phone gap example;
   - edge stripes before and after padding;
   - 2 m vs line-fit alignment;
-  - real 5 → 27 trace map series (`server/aptgans_legacy/`) and the new 5 → 25 series (`server/aptgans/`);
+  - real 5 → 27 trace map series (`server/aptgans_legacy/`) and the 5 → 25 compass series (now in `server/backups/before_fixed_unfixed_split_2026-12-06/aptgans/`);
   - coverage-overlap plot;
   - compass check (`kalaman/out/compass_check.png`) and before/after alignment (`kalaman/out/server_alignment_before_after.png`);
-  - compass-only map `server/aptgans/aptgan_17-26.png` vs the full set.
-- New walks get compass headings automatically. Map them alone with `?start=17`.
+  - compass-only map `aptgan_17-26.png` (same backup folder) vs the full set;
+  - fixed vs unfixed pairs from the new uploads (`server/aptgans/aptgan_<n>_fixed.png` / `_unfixed.png`), starting with `aptgan_20_*`;
+  - a diagonal-leg example: one walk whose turn onto the diagonal path lands in the pool.
+- New walks go to both trace files automatically; every map comes out as a fixed/unfixed pair.
