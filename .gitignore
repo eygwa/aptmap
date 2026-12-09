@@ -30,3 +30,12 @@ training/banks/
 
 # Re-simulated test traces for experiments (regenerate with testing/playing_with_models.ipynb)
 testing/sim_traces_*/
+
+# Slide figures and GIFs (~330 MB; rebuild with docs/figures/collect_existing.py,
+# server/render_figures.py and docs/figures/make_gifs.py). The scripts and the GIF list stay tracked.
+docs/figures/*
+!docs/figures/collect_existing.py
+!docs/figures/make_gifs.py
+!docs/figures/gifs/
+docs/figures/gifs/*
+!docs/figures/gifs/README.md

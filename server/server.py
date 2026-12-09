@@ -22,11 +22,14 @@ def want_trim(query: dict) -> bool:
     return query.get('trim', ['0'])[0].lower() in ('1', 'true', 'yes')
 
 
-def trace_query(query: dict) -> tuple[int | None, int]:
-    """?n= and ?start= -> (n or None, start); ValueError (-> 400) if either isn't an integer"""
+def trace_query(query: dict) -> tuple[int | None, int, float | None]:
+    """?n=, ?start=, ?cutoff= -> (n or None, start, cutoff seconds or None); ValueError (-> 400) if malformed"""
     n = int(query['n'][0]) if 'n' in query else None
     start = int(query['start'][0]) if 'start' in query else 0
-    return n, start
+    cutoff = float(query['cutoff'][0]) if 'cutoff' in query else None
+    if cutoff is not None and not cutoff > 0:     # also rejects nan
+        raise ValueError(f"cutoff must be > 0 seconds, got {query['cutoff'][0]}")
+    return n, start, cutoff
 
 
 class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
@@ -83,10 +86,12 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         # Optional ?n=<int>: use traces up to (not including) index n; no n means all of them.
         # Optional ?start=<int>: first trace index to use (default 0), so ?start=17&n=26 is traces[17:26].
         # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
+        # Optional ?cutoff=<seconds>: cut every trace after that much recorded walking time (crude backoff;
+        #   inserted rest pauses don't count). Files get a _c<seconds> tag, e.g. aptgan_20_c90_fixed.png.
         # Always draws two maps with the same pipeline: aptgan_*_fixed (compass) and aptgan_*_unfixed (line fit).
         try:
-            n, start = trace_query(query)
-            result = draw_maps(self.AptGan, n, trim=want_trim(query), start=start)
+            n, start, cutoff = trace_query(query)
+            result = draw_maps(self.AptGan, n, trim=want_trim(query), start=start, cutoff_s=cutoff)
         except ValueError as e:
             self.send_json(400, {"error": str(e)})
             return
@@ -98,9 +103,17 @@ class SimpleHTTPRequestHandler(BaseHTTPRequestHandler):
         # Optional ?n=<int>: use traces up to (not including) index n; no n means all of them.
         # Optional ?start=<int>: first trace index to use (default 0), so ?start=17&n=26 is traces[17:26].
         # Optional ?trim=1: trim freak-drift traces against the consensus first (trim_drift.py).
+        # Optional ?cutoff=<seconds>: cut every trace after that much recorded walking time (crude backoff;
+        #   inserted rest pauses don't count). Files get a _c<seconds> tag, e.g. aptgan_20_c90_fixed.png.
+        # Optional ?t=<seconds>: playback time. All walks start together at t = 0; each walker still recording
+        #   is placed where they are at t (rest pauses included, finished walks have left). Without it, each
+        #   walker is at their walk's last position. Files get a _t<seconds> tag, e.g. heatmap_52_t300_fixed.png.
         try:
-            n, start = trace_query(query)
-            result = render_heatmaps(self.AptGan, n, trim=want_trim(query), start=start)
+            n, start, cutoff = trace_query(query)
+            t = float(query['t'][0]) if 't' in query else None
+            if t is not None and not 0 <= t < float('inf'):    # also rejects nan
+                raise ValueError(f"t must be >= 0 seconds, got {query['t'][0]}")
+            result = render_heatmaps(self.AptGan, n, trim=want_trim(query), start=start, cutoff_s=cutoff, t_s=t)
         except ValueError as e:
             self.send_json(400, {"error": str(e)})
             return

@@ -191,12 +191,35 @@ def pad_canvas(X: np.ndarray, pad: int = CONTEXT_PAD, keep: int = KEEP_PAD, min_
     return Xp, (slice(top - keep, top + H + keep), slice(left - keep, left + W + keep))
 
 
+def cut_trace(pos: np.ndarray, cutoff_s: float, hz: float = HZ) -> np.ndarray:
+    """Keep a door-frame trace only up to `cutoff_s` seconds of *recorded* walking time.
+
+    Crude backoff: RoNIN's error compounds with time, so late samples are the least trustworthy.
+    The inserted rest pauses (writetrace_supp.insert_pauses: exactly repeated positions) don't
+    count toward the clock, since no RoNIN error builds up during them; real recorded time does,
+    including time actually stood still (RoNIN never returns exactly the same position twice).
+    Pauses that start before the cutoff are kept whole, so the heatmap dwell is unchanged.
+    """
+    recorded = np.r_[False, np.any(np.diff(pos, axis=0) != 0, axis=1)]   # sample came from RoNIN
+    elapsed = np.cumsum(recorded) / hz
+    return pos[elapsed <= cutoff_s]
+
+
+def cutoff_tag(cutoff_s: float | None) -> str:
+    return "" if cutoff_s is None else f"_c{cutoff_s:g}"
+
+
 def map_traces(n: int | None = None, trim: bool = False, start: int = 0,
-               variant: str = "fixed") -> tuple[list[np.ndarray], dict | None]:
+               variant: str = "fixed", cutoff_s: float | None = None) -> tuple[list[np.ndarray], dict | None]:
     """The door-frame traces[start:n] that go into the map, plus a trim summary when trim=True
     (freak-drift tails cut / traces dropped against the consensus, see trim_drift.py).
     Trim indices are positions within the selection (add start for the trace-file index)."""
     traces = load_traces(n, start=start, variant=variant)
+    if cutoff_s is not None:
+        # after alignment (which needs the first ~5.5 m), before trimming
+        if cutoff_s <= 0:
+            raise ValueError(f"cutoff must be > 0 seconds, got {cutoff_s:g}")
+        traces = [cut_trace(tr, cutoff_s) for tr in traces]
     if not trim:
         return traces, None
     kept, report = trim_traces(traces)
@@ -212,14 +235,15 @@ def map_traces(n: int | None = None, trim: bool = False, start: int = 0,
 
 
 @torch.no_grad()
-def draw_maps(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+def draw_maps(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0,
+              cutoff_s: float | None = None) -> dict:
     """draw_map for every trace file (fixed and unfixed) over the same selection -> {variant: result}."""
-    return {v: draw_map(model, n, trim, start, variant=v) for v in writetrace_supp.VARIANTS}
+    return {v: draw_map(model, n, trim, start, variant=v, cutoff_s=cutoff_s) for v in writetrace_supp.VARIANTS}
 
 
 @torch.no_grad()
 def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, start: int = 0,
-             variant: str = "fixed") -> dict:
+             variant: str = "fixed", cutoff_s: float | None = None) -> dict:
     """Run aptgan over traces[start:n] of traces_<variant>.npz (all of them by default).
     With start > 0 the files are aptgan_<start>-<n>_<variant>.* instead of aptgan_<n>_<variant>.*
 
@@ -230,10 +254,12 @@ def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, s
         res     meters per pixel
     and aptgans/aptgan_<n>_<variant>.png (traffic | walkable probability | walkable >= WALK_THRESH).
     With trim=True, freak drift is trimmed first and the files are aptgan_<n>_trim_<variant>.*
+    With cutoff_s, every trace is cut after that many seconds of recorded walking (cut_trace) and the
+    files are aptgan_<n>_c<cutoff>_<variant>.*
     (n still counts the traces before trimming).
     """
     start, n = trace_range(n, start, variant)
-    traces, trim_info = map_traces(n, trim, start, variant)
+    traces, trim_info = map_traces(n, trim, start, variant, cutoff_s)
     origin, shape = canvas_for(traces)
 
     X = rasterize_x(traces, origin, shape, hz=HZ)
@@ -245,12 +271,12 @@ def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, s
     shape = prob.shape
 
     OUT_DIR.mkdir(exist_ok=True)
-    npz_path = OUT_DIR / f"aptgan_{range_tag(start, n)}{'_trim' if trim else ''}_{variant}.npz"
+    npz_path = OUT_DIR / f"aptgan_{range_tag(start, n)}{'_trim' if trim else ''}{cutoff_tag(cutoff_s)}_{variant}.npz"
     png_path = npz_path.with_suffix(".png")
     np.savez_compressed(npz_path, prob=prob, X=X, origin=origin, res=RES)
-    _render(X, prob, traces, origin, png_path, trimmed=trim, first=start, variant=variant)
+    _render(X, prob, traces, origin, png_path, trimmed=trim, first=start, variant=variant, cutoff_s=cutoff_s)
 
-    out = {"variant": variant, "n": n, "start": start, "shape": list(shape), "origin": origin.tolist(), "res": RES,
+    out = {"variant": variant, "n": n, "start": start, "cutoff_s": cutoff_s, "shape": list(shape), "origin": origin.tolist(), "res": RES,
            "npz": npz_path.name, "png": png_path.name}
     if trim_info is not None:
         out["trim"] = trim_info
@@ -258,7 +284,7 @@ def draw_map(model: torch.nn.Module, n: int | None = None, trim: bool = False, s
 
 
 def _render(X: np.ndarray, prob: np.ndarray, traces: list[np.ndarray], origin: np.ndarray, path: Path,
-            trimmed: bool = False, first: int = 0, variant: str = ""):
+            trimmed: bool = False, first: int = 0, variant: str = "", cutoff_s: float | None = None):
     import matplotlib
     matplotlib.use("Agg")   # no window: this runs inside the server
     import matplotlib.pyplot as plt
@@ -277,7 +303,8 @@ def _render(X: np.ndarray, prob: np.ndarray, traces: list[np.ndarray], origin: n
         axs[0].scatter(*tr[-1], color=c, s=25, edgecolors="k", zorder=3)   # end point
     axs[0].scatter([0], [0], marker="s", s=50, c="cyan", edgecolors="k", zorder=4, label="door")
     which = f"traces {first}-{first + n - 1}" if first else f"{n} traces"
-    axs[0].set_title(f"traffic ({which}{', trimmed' if trimmed else ''})")
+    cut = f", cut at {cutoff_s:g}s" if cutoff_s is not None else ""
+    axs[0].set_title(f"traffic ({which}{', trimmed' if trimmed else ''}{cut})")
     if variant:
         label = {"fixed": "fixed: compass heading alignment", "unfixed": "unfixed: door line fit only"}
         fig.suptitle(label.get(variant, variant), y=1.04, fontsize=14, fontweight="bold")

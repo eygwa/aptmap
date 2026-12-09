@@ -140,38 +140,70 @@ def render_guy(pos, walk_img, origin, res, path, thresh=drawmap_supp.WALK_THRESH
     return grid, cell_walk, stats
 
 
-def render_heatmaps(model, n: int | None = None, trim: bool = False, start: int = 0) -> dict:
+def render_heatmaps(model, n: int | None = None, trim: bool = False, start: int = 0,
+                    cutoff_s: float | None = None, t_s: float | None = None) -> dict:
     """render_heatmap for every trace file (fixed and unfixed) -> {variant: result}."""
-    return {v: render_heatmap(model, n, trim, start, variant=v) for v in drawmap_supp.writetrace_supp.VARIANTS}
+    return {v: render_heatmap(model, n, trim, start, variant=v, cutoff_s=cutoff_s, t_s=t_s)
+            for v in drawmap_supp.writetrace_supp.VARIANTS}
 
 
-def render_heatmap(model, n: int | None = None, trim: bool = False, start: int = 0, variant: str = "fixed") -> dict:
+def positions_at(t_s: float, n: int, start: int, variant: str) -> tuple[np.ndarray, int]:
+    """Where each walker in traces[start:n] is t_s seconds after their own walk started.
+
+    Playback: every walk starts at t = 0 together. Walks that ended before t_s have left and aren't
+    counted. The saved timeline includes the inserted rest pauses, so a resting walker sits still.
+    Uses the whole walk (no cutoff/trim): those only change the map underneath.
+    Returns (positions (k, 2) in the door frame, how many of them are resting).
+    """
+    traces = drawmap_supp.load_traces(n, start=start, variant=variant)
+    with np.load(drawmap_supp.trace_path(variant)) as f:
+        ts = [f[f"trace_{i}_t"] - f[f"trace_{i}_t"][0] for i in range(start, n)]
+    pos, resting = [], 0
+    for tr, t in zip(traces, ts):
+        if t_s <= t[-1]:
+            k = min(int(np.searchsorted(t, t_s)), len(t) - 1)
+            pos.append(tr[k])
+            resting += bool(k > 0 and np.array_equal(tr[k], tr[k - 1]))
+    return np.array(pos, dtype=float).reshape(-1, 2), resting
+
+
+def render_heatmap(model, n: int | None = None, trim: bool = False, start: int = 0, variant: str = "fixed",
+                   cutoff_s: float | None = None, t_s: float | None = None) -> dict:
     """Heatmap of where the people in traces[start:n] are now (all traces by default),
     over the aptgan map for those same traces. start > 0 -> heatmap_<start>-<n>.*
 
-    Each trace's last position counts as where that person is. Runs draw_map first (one aptgan
+    Each trace's last position counts as where that person is; with t_s, it's where they are t_s seconds
+    into playback instead (positions_at: all walks start together, finished walks have left; files get
+    a _t<seconds> tag). Runs draw_map first (one aptgan
     pass, so it's cheap) so the walkable map always matches the traces in traces_<variant>.npz.
     Writes heatmaps/heatmap_<n>_<variant>.png and .npz (grid, walkable, origin, step).
     """
     start, n = drawmap_supp.trace_range(n, start, variant)
     # trim=True: same consensus trimming as the map; a trimmed trace's "latest position" is its cut point
-    traces, trim_info = drawmap_supp.map_traces(n, trim, start, variant)
+    # cutoff_s: a cut trace's "latest position" is where it was at the cutoff
+    traces, trim_info = drawmap_supp.map_traces(n, trim, start, variant, cutoff_s)
 
-    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n, trim, start, variant)["npz"]
+    apt_path = drawmap_supp.OUT_DIR / drawmap_supp.draw_map(model, n, trim, start, variant, cutoff_s)["npz"]
     with np.load(apt_path) as a:
         prob, origin, res = a["prob"], a["origin"], float(a["res"])
 
-    pos = np.array([tr[-1] for tr in traces])
+    if t_s is None:
+        pos, resting, who = np.array([tr[-1] for tr in traces]), None, "latest positions"
+    else:
+        pos, resting = positions_at(t_s, n, start, variant)
+        who = f"t = {int(t_s // 60)}:{int(t_s % 60):02d}, {len(pos)} present, {resting} resting"
 
     OUT_DIR.mkdir(exist_ok=True)
-    png_path = OUT_DIR / f"heatmap_{drawmap_supp.range_tag(start, n)}{'_trim' if trim else ''}_{variant}.png"
+    png_path = OUT_DIR / f"heatmap_{drawmap_supp.range_tag(start, n)}{'_trim' if trim else ''}{drawmap_supp.cutoff_tag(cutoff_s)}{'' if t_s is None else f'_t{t_s:g}'}_{variant}.png"
     npz_path = png_path.with_suffix(".npz")
     step = 0.1
     grid, cell_walk, stats = render_guy(pos, prob, origin, res, png_path, step=step,
-                                        title=f"{variant}: {n - start} traces{f' ({start}-{n - 1})' if start else ''}{', trimmed' if trim else ''}, latest positions")
+                                        title=f"{variant}: {n - start} traces{f' ({start}-{n - 1})' if start else ''}{', trimmed' if trim else ''}{f', cut at {cutoff_s:g}s' if cutoff_s is not None else ''}, {who}")
     np.savez_compressed(npz_path, grid=grid, walkable=cell_walk, origin=origin, step=step, pos=pos)
 
-    out = {"variant": variant, "n": n, "start": start, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
+    out = {"variant": variant, "n": n, "start": start, "cutoff_s": cutoff_s, "t_s": t_s, **stats, "aptgan": apt_path.name, "png": png_path.name, "npz": npz_path.name}
+    if t_s is not None:
+        out["resting"] = resting
     if trim_info is not None:
         out["trim"] = trim_info
     return out
